@@ -9,6 +9,7 @@ import { icon, iconEl, hydrateIcons } from './icons.js';
 import { fmtTime } from './voice-engine.js';
 import * as exporter from './export.js';
 import { pageContent } from './text.js';
+import { APP_VERSION } from './version.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {
@@ -1121,6 +1122,7 @@ $('#download-btn').addEventListener('click', openDownload);
 async function start() {
   try { await navigator.storage?.persist?.(); } catch {}
   hydrateIcons();
+  $('#app-version').textContent = `v${APP_VERSION}`;
   await books.ensureWelcome();
   await renderLibrary();
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
