@@ -1,5 +1,5 @@
 // Neural text-to-speech (Piper voices) running on the phone, inside a worker.
-// Messages in:  {type:'load', voice}  {type:'speak', id, text}
+// Messages in:  {type:'load', voice}  {type:'speak', id, text, speed?}
 // Messages out: {type:'progress', loaded, total}  {type:'ready'}  {type:'audio', id, pcm, sampleRate}  {type:'error', id?, message}
 import * as ort from '../vendor/ort/ort.wasm.min.mjs';
 import { createPiperPhonemize } from '../vendor/piper/piper_phonemize.mjs';
@@ -85,7 +85,7 @@ async function load(voice) {
   postMessage({ type: 'ready' });
 }
 
-async function speak(text) {
+async function speak(text, speed = 1) {
   const all = await phonemeIds(text);
   const inf = config.inference || {};
   const sr = config.audio?.sample_rate || 22050;
@@ -95,7 +95,7 @@ async function speak(text) {
     const feeds = {
       input: new ort.Tensor('int64', BigInt64Array.from(ids.map(BigInt)), [1, ids.length]),
       input_lengths: new ort.Tensor('int64', BigInt64Array.from([BigInt(ids.length)]), [1]),
-      scales: new ort.Tensor('float32', Float32Array.from([inf.noise_scale ?? 0.667, inf.length_scale ?? 1, inf.noise_w ?? 0.8]), [3]),
+      scales: new ort.Tensor('float32', Float32Array.from([inf.noise_scale ?? 0.667, (inf.length_scale ?? 1) / speed, inf.noise_w ?? 0.8]), [3]),
     };
     if (config.num_speakers > 1) feeds.sid = new ort.Tensor('int64', BigInt64Array.from([0n]), [1]);
     const out = await session.run(feeds);
@@ -116,7 +116,7 @@ self.onmessage = (e) => {
     try {
       if (msg.type === 'load') await load(msg.voice);
       else if (msg.type === 'speak') {
-        const { pcm, sampleRate } = await speak(msg.text);
+        const { pcm, sampleRate } = await speak(msg.text, msg.speed || 1);
         postMessage({ type: 'audio', id: msg.id, pcm, sampleRate }, [pcm.buffer]);
       }
     } catch (err) {

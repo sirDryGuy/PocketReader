@@ -4,6 +4,11 @@ import { Reader } from './player.js';
 import { BUILT_IN_VOICES, SYSTEM_VOICE, voiceById, downloadedVoiceIds, removeVoice } from './voices.js';
 import { fileToCanvas, detectCorners, straighten, cleanUp, canvasToBlob } from './imaging.js';
 import { recognize } from './ocr.js';
+import { ranges, chapterAt } from './chapters.js';
+import { icon, iconEl, hydrateIcons } from './icons.js';
+import { fmtTime } from './voice-engine.js';
+import * as exporter from './export.js';
+import { pageContent } from './text.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {
@@ -62,7 +67,7 @@ function sheet({ title, text, items = [], input, inputType = 'text', inputValue 
   for (const it of items) {
     const b = el('button', { class: 'item' + (it.danger ? ' danger' : '') },
       el('span', {}, it.label, it.sub ? el('span', { class: 'sub' }, it.sub) : null),
-      it.check ? el('span', { class: 'check' }, '✓') : null);
+      it.check ? el('span', { class: 'check' }, iconEl('check', 20)) : null);
     b.addEventListener('click', () => closeSheet(it.value === '__ok' ? field.value : it.value));
     box.append(b);
   }
@@ -100,7 +105,7 @@ async function renderLibrary() {
       });
     }
     const pct = b.pageCount > 1 ? Math.round((b.page / (b.pageCount - 1)) * 100) : 0;
-    const more = el('button', { class: 'icon-btn', 'aria-label': 'More' }, '⋯');
+    const more = el('button', { class: 'icon-btn', 'aria-label': 'More' }, iconEl('more'));
     more.addEventListener('click', (e) => { e.stopPropagation(); bookMenu(b); });
     const row = el('li', { class: 'book' },
       cover,
@@ -112,6 +117,7 @@ async function renderLibrary() {
     row.addEventListener('click', () => openBook(b.id));
     list.append(row);
   }
+  renderDownloads();
   const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   $('#install-hint').hidden = standalone || !/iPhone|iPad|iPod/.test(navigator.userAgent);
 }
@@ -252,13 +258,6 @@ async function renderPageImage() {
   } else wrap.replaceChildren(img);
 }
 
-function fmtTime(sec) {
-  sec = Math.max(0, Math.round(sec));
-  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
-  if (h) return `${h} h ${m} min`;
-  if (m) return `${m} min`;
-  return `${sec} s`;
-}
 
 function renderReader(forcePage) {
   if (!reader.book) return;
@@ -270,18 +269,23 @@ function renderReader(forcePage) {
   $('#page-text').hidden = showingImage;
   $('#page-image-wrap').hidden = !showingImage;
   $('#page-label').textContent = `Page ${reader.page + 1} of ${b.pageCount}`;
+  const ci = chapterAt(b, reader.page);
+  $('#chapter-label').hidden = ci < 0;
+  if (ci >= 0) $('#chapter-text').textContent = b.chapters[ci].title;
   const slider = $('#page-slider');
   slider.max = b.pageCount;
   if (!sliding) slider.value = reader.page + 1;
   const left = reader.secondsLeft();
   $('#time-left').textContent = left ? `${fmtTime(left)} left${b.stopAfterPage ? ` to p. ${b.stopAfterPage}` : ''}` : '';
-  $('#play-btn').textContent = reader.playing ? '❚❚' : '▶';
-  $('#play-btn').setAttribute('aria-label', reader.playing ? 'Pause' : 'Play');
-  $('#play-btn').classList.toggle('busy', reader.playing && reader.waiting);
+  const active = reader.playing || reader.buildTarget;
+  const want = active ? 'pause' : 'play';
+  if ($('#play-btn').dataset.state !== want) { $('#play-btn').innerHTML = icon(want, 32); $('#play-btn').dataset.state = want; }
+  $('#play-btn').setAttribute('aria-label', active ? 'Pause' : 'Play');
+  $('#play-btn').classList.toggle('busy', (reader.playing && reader.waiting) || !!reader.buildTarget);
   $('#speed-btn').textContent = speedLabel(reader.rate);
-  const sleepOn = reader.sleepEnd || reader.sleepAtPageEnd;
+  const sleepOn = reader.sleepEnd || reader.sleepAtPageEnd || reader.sleepAtChapterEnd;
   $('#sleep-btn').classList.toggle('on', !!sleepOn);
-  $('#sleep-btn').textContent = reader.sleepEnd ? `☾ ${Math.ceil((reader.sleepEnd - Date.now()) / 60000)}m` : reader.sleepAtPageEnd ? '☾ page' : '☾';
+  $('#sleep-text').textContent = reader.sleepEnd ? `${Math.ceil((reader.sleepEnd - Date.now()) / 60000)}m` : reader.sleepAtPageEnd ? 'Page' : reader.sleepAtChapterEnd ? 'Chapter' : '';
   renderStatus();
 }
 
@@ -290,11 +294,19 @@ function renderStatus() {
   let text = reader.status;
   let warn = /Couldn|wrong|Tap play/.test(text || '');
   if (!text && reader.mode() === 'system' && reader.playing) text = 'iPhone voice: reading stops if the screen locks.';
-  if ((!text || text === 'Getting ready…') && reader.mode() === 'neural' && reader.readySecs != null && (reader.playing || reader.prepareTarget)) {
+  const busyMaking = reader.playing || reader.prepareTarget || reader.buildTarget;
+  if ((!text || text === 'Getting ready…') && reader.mode() === 'neural' && reader.readySecs != null && busyMaking) {
     const r = reader.readySecs;
-    if (reader.waiting) text = 'Preparing audio…';
-    else if (reader.prepareTarget && !reader.playing) text = `Getting ready… ${fmtTime(r)} of ${fmtTime(reader.prepareTarget)} done. Keep this screen open.`;
-    else if (r >= 60) text = `${fmtTime(r)} of audio ready ahead · OK to lock the screen`;
+    const made = reader.readyAudio || 0;
+    const speed = reader.speedOfMaking();
+    if (reader.buildTarget) {
+      const left = Math.max(0, reader.buildTarget - made) / speed;
+      text = `Building up audio so it won’t stop · starts in about ${fmtTime(left)}. Keep this screen open.`;
+    } else if (reader.waiting) text = 'Preparing audio…';
+    else if (reader.prepareTarget && !reader.playing) {
+      const left = Math.max(0, reader.prepareTarget - made) / speed;
+      text = `Getting ready · ${Math.min(100, Math.round((made / reader.prepareTarget) * 100))}% · about ${fmtTime(left)} left. Keep this screen open.`;
+    } else if (r >= 60) text = `${fmtTime(r)} of audio ready ahead · OK to lock the screen`;
     else text = 'Preparing audio ahead…';
   }
   st.textContent = text || '';
@@ -306,7 +318,35 @@ reader.addEventListener('page', () => renderReader(true));
 reader.addEventListener('ready', renderStatus);
 reader.addEventListener('tick', () => renderReader(false));
 
-$('#play-btn').addEventListener('click', () => reader.toggle());
+$('#play-btn').addEventListener('click', onPlayTap);
+
+/**
+ * Play. When listening faster than this phone can make audio, offer to build up enough audio first
+ * so playback never has to stop and wait.
+ */
+async function onPlayTap() {
+  if (reader.playing) return reader.pause();
+  if (reader.buildTarget) return reader.cancelPrepare();
+  if (reader.mode() !== 'neural') return reader.play();
+  reader.unlockAudio(); // must happen during the tap
+  const plan = await reader.headStartPlan();
+  if (plan.waitSecs < 20 || !reader.renderSpeed) {
+    if (plan.waitSecs >= 3 && reader.renderSpeed) reader.buildUp(plan.needAudio);
+    else reader.play();
+    return;
+  }
+  const v = await sheet({
+    title: 'Build up audio first?',
+    text: `At ${speedLabel(plan.S)} you listen faster than this phone makes audio (about ${plan.R.toFixed(1)}×). ` +
+      `To read to ${plan.label} without stopping, it needs about ${fmtTime(plan.waitSecs)} to build up audio first.`,
+    items: [
+      { label: 'Build up, then play', sub: `Starts by itself in about ${fmtTime(plan.waitSecs)} · keep this screen open`, value: 'build' },
+      { label: 'Play now', sub: 'It may pause now and then to catch up', value: 'now' },
+    ],
+  });
+  if (v === 'build') reader.buildUp(plan.needAudio);
+  else if (v === 'now') reader.play();
+}
 $('#prev-btn').addEventListener('click', () => reader.jumpSentence(-1));
 $('#next-btn').addEventListener('click', () => reader.jumpSentence(1));
 
@@ -331,9 +371,10 @@ $('#sleep-btn').addEventListener('click', async () => {
   const v = await sheet({
     title: 'Sleep timer',
     items: [
-      { label: 'Off', value: 'off', check: !reader.sleepEnd && !reader.sleepAtPageEnd },
+      { label: 'Off', value: 'off', check: !reader.sleepEnd && !reader.sleepAtPageEnd && !reader.sleepAtChapterEnd },
       ...[5, 10, 15, 30, 45, 60, 90].map((m) => ({ label: `${m} minutes`, value: m })),
       { label: 'At the end of this page', value: 'page', check: reader.sleepAtPageEnd },
+      reader.book.chapters?.length ? { label: 'At the end of this chapter', value: 'chapter', check: reader.sleepAtChapterEnd } : null,
     ],
   });
   if (v === 'off') reader.setSleep(null);
@@ -346,16 +387,22 @@ $('#reader-menu-btn').addEventListener('click', async () => {
   const v = await sheet({
     title: b.title,
     items: [
+      { label: 'Chapters…', sub: b.selected ? `Reading ${b.selected.length} of ${b.chapters.length} chapters` : 'Pick which chapters to read', value: 'chapters' },
+      { label: 'Add a chapter here', sub: `Starts a chapter at page ${reader.page + 1}`, value: 'addch' },
       neural ? { label: 'Get ready to listen…', sub: 'Make audio ahead so it plays with the screen locked', value: 'prepare' } : null,
       { label: 'Voice…', sub: neural ? voiceById(reader.voiceId)?.label : 'iPhone voice', value: 'voice' },
       { label: 'Go to page…', value: 'goto' },
       { label: b.stopAfterPage ? `Stop after page ${b.stopAfterPage}…` : 'Stop after page…', value: 'stop' },
       { label: showingImage ? 'Show text' : 'Show page picture', value: 'image' },
+      { label: 'Download…', sub: 'Save a video or audio of the reading', value: 'download' },
       { label: 'Larger text', value: 'bigger' },
       { label: 'Smaller text', value: 'smaller' },
     ].filter(Boolean),
   });
-  if (v === 'prepare') prepareMenu();
+  if (v === 'download') openDownload();
+  else if (v === 'chapters') openChapters();
+  else if (v === 'addch') addChapterHere();
+  else if (v === 'prepare') prepareMenu();
   else if (v === 'voice') voiceMenu();
   else if (v === 'goto') {
     const n = await sheet({ title: `Go to page (1–${b.pageCount})`, input: 'Page number', inputType: 'number', okLabel: 'Go' });
@@ -383,16 +430,36 @@ $('#reader-menu-btn').addEventListener('click', async () => {
 });
 
 async function prepareMenu() {
+  const b = reader.book;
+  const S = reader.rate;
+  const options = [[15, '15 minutes'], [30, '30 minutes'], [60, '1 hour'], [120, '2 hours']]
+    .map(([m, label]) => ({ label: `${label} of listening`, audio: m * 60 * S }));
+  const ci = chapterAt(b, reader.page);
+  if (ci >= 0) {
+    const r = ranges(b)[ci];
+    let chars = 0;
+    const c = reader.contents.get(reader.page);
+    if (c) for (let i = reader.sentence; i < c.sentences.length; i++) chars += c.sentences[i].end - c.sentences[i].start;
+    for (let p = reader.page + 1; p <= r.end; p++) chars += reader.contents.get(p)?.text.length ?? reader.avgPageChars();
+    options.push({ label: 'The rest of this chapter', audio: reader.audioFor(chars) });
+  }
+  const all = reader.audioFor(reader.charsLeft());
+  const shown = options.filter((o) => o.audio < all * 0.95);
+  shown.push({ label: b.selected ? 'All the chapters you picked' : 'The rest of the book', audio: all });
+  const items = [];
+  for (const o of shown) {
+    const wait = await reader.timeToMake(o.audio);
+    items.push({
+      label: o.label,
+      sub: wait < 5 ? 'Already ready' : `Takes about ${fmtTime(wait)}${reader.renderSpeed ? '' : ' (a guess until it has made some audio)'}`,
+      value: o.audio,
+    });
+  }
+  if (reader.prepareTarget) items.push({ label: 'Stop getting ready', value: 'cancel', danger: true });
   const v = await sheet({
     title: 'Get ready to listen',
-    text: 'Keep Pocket Reader open while it makes the audio. Then you can lock the screen and listen without stopping.',
-    items: [
-      { label: '15 minutes ahead', value: 15 },
-      { label: '30 minutes ahead', value: 30 },
-      { label: '1 hour ahead', value: 60 },
-      { label: '2 hours ahead', value: 120 },
-      reader.prepareTarget ? { label: 'Stop getting ready', value: 'cancel', danger: true } : null,
-    ].filter(Boolean),
+    text: `Makes the audio now, at ${speedLabel(S)}, so you can lock the screen and listen without stopping. Keep Pocket Reader open while it works.`,
+    items,
   });
   if (v === 'cancel') reader.cancelPrepare();
   else if (v) reader.prepare(v);
@@ -427,6 +494,172 @@ async function voiceMenu() {
   }
   if (v !== reader.voiceId) reader.setVoice(v);
 }
+
+// ---------------- Chapters ----------------
+
+let finding = null; // {stop: bool} while chapters are being looked for
+
+function openChapters() {
+  show('chapters');
+  renderChapters();
+  const b = reader.book;
+  if (!b.chapters?.length && !b.chaptersChecked) findChapters();
+}
+
+function closeChapters() {
+  if (finding) finding.stop = true;
+  show('reader');
+  renderReader(true);
+}
+$('#ch-back').addEventListener('click', closeChapters);
+
+async function findChapters() {
+  const b = reader.book;
+  const job = { stop: false };
+  finding = job;
+  $('#ch-empty').hidden = true;
+  $('#ch-note').textContent = 'Looking for chapters…';
+  try {
+    const found = await books.findChapters(b,
+      (done, total) => { if (!job.stop) $('#ch-note').textContent = `Looking for chapters… page ${done} of ${total}`; },
+      () => job.stop || reader.book !== b);
+    if (found == null) return;
+  } catch (err) {
+    $('#ch-note').textContent = 'Couldn’t look through this book: ' + err.message;
+  } finally {
+    if (finding === job) finding = null;
+  }
+  if (reader.book === b) { reader.metaLabel = null; reader.updateMetadata(); renderChapters(); }
+}
+$('#ch-find').addEventListener('click', findChapters);
+
+function chapterMinutes(r) {
+  const known = [...reader.contents.values()].filter((x) => x.sentences.length);
+  const avg = known.length ? known.reduce((s, x) => s + x.text.length, 0) / known.length : 1800;
+  return ((r.end - r.page + 1) * avg) / reader.charsPerSecond / reader.rate;
+}
+
+function renderChapters() {
+  const b = reader.book;
+  const list = $('#ch-list');
+  list.replaceChildren();
+  const rs = ranges(b);
+  const sel = b.selected;
+  const now = chapterAt(b, reader.page);
+  if (!finding) {
+    $('#ch-note').textContent = !rs.length ? '' :
+      (b.chaptersFrom === 'bookmarks' ? 'From the PDF’s bookmarks. ' : b.chaptersFrom === 'headings' ? 'Found from headings in the text. ' : '') +
+      'Tick the chapters you want; reading skips the rest. Tap a name to go there.';
+  }
+  $('#ch-empty').hidden = !!rs.length || !!finding;
+  for (const r of rs) {
+    const on = !sel || sel.includes(r.index);
+    const check = el('button', { class: 'ch-check', role: 'checkbox', 'aria-checked': String(on), 'aria-label': `Read ${r.title}` }, el('span', {}, on ? iconEl('check', 16) : ''));
+    check.addEventListener('click', () => toggleChapter(r.index));
+    const pages = r.end > r.page ? `Pages ${r.page + 1}–${r.end + 1}` : `Page ${r.page + 1}`;
+    const main = el('button', { class: 'ch-main' },
+      el('div', { class: 'ch-title' }, r.title),
+      el('div', { class: 'ch-sub' }, r.index === now ? el('span', { class: 'ch-now' }, 'Now reading · ') : null,
+        `${pages} · about ${fmtTime(chapterMinutes(r))}`));
+    main.addEventListener('click', () => { closeChapters(); reader.goTo(r.page, 0); });
+    const more = el('button', { class: 'icon-btn', 'aria-label': 'Chapter options' }, iconEl('more'));
+    more.addEventListener('click', () => chapterMenu(r.index));
+    list.append(el('li', { class: 'ch-row' + (on ? '' : ' off') }, check, main, more));
+  }
+  const count = sel ? sel.length : rs.length;
+  $('#ch-play').disabled = !count;
+  $('#ch-play').textContent = !rs.length ? 'Read' : sel ? `Read ${count} chapter${count === 1 ? '' : 's'}` : 'Read all chapters';
+  $('#ch-all').hidden = $('#ch-none').hidden = !rs.length;
+}
+
+function setSelection(selected) {
+  const b = reader.book;
+  b.selected = selected && selected.length === b.chapters.length ? null : selected;
+  reader.savePosition();
+  reader.pump();
+  renderChapters();
+}
+
+function toggleChapter(i) {
+  const b = reader.book;
+  const cur = b.selected ? [...b.selected] : b.chapters.map((_, k) => k);
+  const at = cur.indexOf(i);
+  if (at >= 0) cur.splice(at, 1); else cur.push(i);
+  setSelection(cur.sort((x, y) => x - y));
+}
+$('#ch-all').addEventListener('click', () => setSelection(null));
+$('#ch-none').addEventListener('click', () => setSelection([]));
+
+$('#ch-play').addEventListener('click', async () => {
+  const b = reader.book;
+  if (reader.mode() === 'neural') reader.unlockAudio(); // must happen during the tap
+  const rs = ranges(b).filter((r) => !b.selected || b.selected.includes(r.index));
+  const cur = chapterAt(b, reader.page);
+  const inside = !rs.length || rs.some((r) => r.index === cur);
+  closeChapters();
+  if (!inside) await reader.goTo(rs[0].page, 0);
+  if (!reader.playing) reader.play();
+});
+
+async function chapterMenu(i) {
+  const b = reader.book;
+  const c = b.chapters[i];
+  const v = await sheet({
+    title: c.title,
+    items: [
+      { label: 'Read only this chapter', value: 'only' },
+      { label: 'Rename', value: 'rename' },
+      { label: 'Remove this chapter mark', sub: 'Its pages join the chapter before', value: 'delete', danger: true },
+    ],
+  });
+  if (v === 'only') { setSelection([i]); $('#ch-play').click(); }
+  else if (v === 'rename') {
+    const name = await sheet({ title: 'Rename chapter', input: 'Name', inputValue: c.title, okLabel: 'Save' });
+    if (name && name.trim()) { c.title = name.trim(); reader.savePosition(); reader.metaLabel = null; reader.updateMetadata(); renderChapters(); }
+  } else if (v === 'delete') {
+    b.chapters.splice(i, 1);
+    if (b.selected) b.selected = b.selected.filter((k) => k !== i).map((k) => (k > i ? k - 1 : k));
+    if (b.chapters.length === 1 && !b.chapters[0].own) b.chapters = [];
+    setSelection(b.selected);
+  }
+}
+
+$('#ch-menu').addEventListener('click', async () => {
+  const b = reader.book;
+  const v = await sheet({
+    title: 'Chapters',
+    items: [
+      { label: `Add a chapter at page ${reader.page + 1}`, value: 'add' },
+      { label: 'Look for chapters again', sub: 'Replaces the found chapters; keeps ones you added', value: 'find' },
+      b.chapters?.length ? { label: 'Remove all chapters', value: 'clear', danger: true } : null,
+    ].filter(Boolean),
+  });
+  if (v === 'add') addChapterHere(true);
+  else if (v === 'find') findChapters();
+  else if (v === 'clear') { b.chapters = []; b.selected = null; b.chaptersChecked = true; setSelection(null); }
+});
+
+async function addChapterHere(fromList) {
+  const b = reader.book;
+  const page = reader.page;
+  const n = (b.chapters || []).filter((c) => c.title !== 'Beginning').length + 1;
+  const name = await sheet({ title: `New chapter at page ${page + 1}`, input: 'Name', inputValue: `Chapter ${n}`, okLabel: 'Add' });
+  if (!name || !name.trim()) return;
+  const list = (b.chapters || []).filter((c) => c.page !== page);
+  const wasAll = !b.selected;
+  list.push({ title: name.trim(), page, own: true });
+  list.sort((x, y) => x.page - y.page);
+  if (list[0].page > 0) list.unshift({ title: 'Beginning', page: 0 });
+  b.chapters = list;
+  b.chaptersChecked = true;
+  if (!wasAll) b.selected = null; // chapter numbers moved; start from "read all"
+  reader.savePosition();
+  reader.metaLabel = null;
+  reader.updateMetadata();
+  if (fromList) renderChapters(); else renderReader(false);
+}
+
+$('#chapter-label').addEventListener('click', openChapters);
 
 // ---------------- Scanner ----------------
 
@@ -498,9 +731,9 @@ function renderScanList() {
     };
     list.append(el('li', { class: 'scan-item' }, img,
       el('div', { class: 'moves' },
-        el('button', { 'aria-label': 'Move earlier', onclick: () => move(-1), disabled: i === 0 }, '‹'),
+        el('button', { 'aria-label': 'Move earlier', onclick: () => move(-1), disabled: i === 0 }, iconEl('back', 20)),
         el('span', { class: 'num' }, String(i + 1)),
-        el('button', { 'aria-label': 'Move later', onclick: () => move(1), disabled: i === scanPages.length - 1 }, '›'))));
+        el('button', { 'aria-label': 'Move later', onclick: () => move(1), disabled: i === scanPages.length - 1 }, iconEl('forward', 20)))));
   });
   $('#scan-done').disabled = !scanPages.length;
 }
@@ -555,14 +788,13 @@ function drawHandles() {
     svg.append(c);
   });
   // Arrow showing which way is up after turning.
-  const label = document.createElementNS(ns, 'text');
   const cx = pts.reduce((s, p) => s + p.x, 0) / 4, cy = pts.reduce((s, p) => s + p.y, 0) / 4;
-  label.setAttribute('x', cx); label.setAttribute('y', cy);
-  label.setAttribute('fill', '#fff'); label.setAttribute('font-size', '34'); label.setAttribute('text-anchor', 'middle');
-  label.setAttribute('dominant-baseline', 'middle');
-  label.setAttribute('transform', `rotate(${-editRotation * 90} ${cx} ${cy})`);
-  label.textContent = '↑';
-  svg.append(label);
+  const arrow = document.createElementNS(ns, 'path');
+  arrow.setAttribute('d', `M${cx} ${cy + 20}V${cy - 20}M${cx - 13} ${cy - 7}L${cx} ${cy - 20}L${cx + 13} ${cy - 7}`);
+  arrow.setAttribute('fill', 'none'); arrow.setAttribute('stroke', '#fff'); arrow.setAttribute('stroke-width', '4');
+  arrow.setAttribute('stroke-linecap', 'round'); arrow.setAttribute('stroke-linejoin', 'round');
+  arrow.setAttribute('transform', `rotate(${-editRotation * 90} ${cx} ${cy})`);
+  svg.append(arrow);
 }
 
 let dragIdx = -1;
@@ -644,10 +876,251 @@ $('#scan-done').addEventListener('click', async () => {
   }
 });
 
+// ---------------- Download ----------------
+
+const SPEED_CHOICES = [1, 1.25, 1.5, 2, 2.5, 3];
+const dl = { scope: null, format: 'video', speed: 1, job: null, result: null, est: null, estToken: 0 };
+
+function choiceRow({ group, value, title, sub, iconName, checked, onPick }) {
+  const row = el('button', { class: 'choice' + (checked ? ' on' : ''), role: 'radio', 'aria-checked': String(checked) },
+    iconName ? el('span', { class: 'choice-ico' }, iconEl(iconName)) : null,
+    el('span', { class: 'choice-text' }, el('span', { class: 'choice-title' }, title), sub ? el('span', { class: 'choice-sub' }, sub) : null),
+    el('span', { class: 'radio' }, checked ? iconEl('check', 14) : ''));
+  row.addEventListener('click', () => onPick(value));
+  row.dataset.group = group;
+  return row;
+}
+
+function dlScopes() {
+  const b = reader.book;
+  const out = [{ id: 'page', title: 'This page', sub: `Page ${reader.page + 1}`, pages: [reader.page] }];
+  const rs = ranges(b);
+  const ci = chapterAt(b, reader.page);
+  if (ci >= 0) {
+    const r = rs[ci];
+    out.unshift({ id: 'chapter', title: 'This chapter', sub: `${r.title} · pages ${r.page + 1}–${r.end + 1}`, pages: range(r.page, r.end) });
+  }
+  if (b.selected?.length) {
+    const pages = rs.filter((r) => b.selected.includes(r.index)).flatMap((r) => range(r.page, r.end));
+    out.push({ id: 'picked', title: 'The chapters you picked', sub: `${b.selected.length} chapter${b.selected.length === 1 ? '' : 's'} · ${pages.length} pages`, pages });
+  }
+  const from = Math.max(1, Number($('#dl-from').value) || reader.page + 1);
+  const to = Math.min(b.pageCount, Math.max(from, Number($('#dl-to').value) || from));
+  out.push({ id: 'range', title: 'Pages…', sub: `Pages ${from}–${to}`, pages: range(from - 1, to - 1) });
+  out.push({ id: 'book', title: 'The whole book', sub: `${b.pageCount} pages`, pages: range(0, b.pageCount - 1) });
+  return out;
+}
+const range = (a, b) => Array.from({ length: Math.max(0, b - a + 1) }, (_, i) => a + i);
+
+async function openDownload() {
+  if (dl.job) { show('download'); return; }
+  show('download');
+  dl.result = null;
+  $('#dl-setup').hidden = false;
+  $('#dl-progress').hidden = true;
+  $('#dl-done').hidden = true;
+  $('#dl-from').value = reader.page + 1;
+  $('#dl-to').value = Math.min(reader.book.pageCount, reader.page + 10);
+  const scopes = dlScopes();
+  if (!scopes.some((x) => x.id === dl.scope)) dl.scope = scopes[0].id;
+  dl.speed = SPEED_CHOICES.includes(reader.rate) ? reader.rate : 1;
+  await exporter.capabilities();
+  renderDownloadSetup();
+}
+
+function renderDownloadSetup() {
+  const scopes = dlScopes();
+  $('#dl-scope').replaceChildren(...scopes.map((x) => choiceRow({
+    group: 'scope', value: x.id, title: x.title, sub: x.sub, checked: dl.scope === x.id,
+    onPick: (v) => { dl.scope = v; renderDownloadSetup(); },
+  })));
+  $('#dl-range').hidden = dl.scope !== 'range';
+  $('#dl-format').replaceChildren(
+    choiceRow({ group: 'format', value: 'video', iconName: 'video', title: 'Video', sub: 'The text, highlighted as it’s read · saves to Photos', checked: dl.format === 'video', onPick: (v) => { dl.format = v; renderDownloadSetup(); } }),
+    choiceRow({ group: 'format', value: 'audio', iconName: 'audio', title: 'Audio only', sub: 'MP3 · saves to Files', checked: dl.format === 'audio', onPick: (v) => { dl.format = v; renderDownloadSetup(); } }));
+  $('#dl-speed').replaceChildren(...SPEED_CHOICES.map((x) => {
+    const b = el('button', { class: 'seg' + (dl.speed === x ? ' on' : ''), role: 'radio', 'aria-checked': String(dl.speed === x) }, speedLabel(x));
+    b.addEventListener('click', () => { dl.speed = x; renderDownloadSetup(); });
+    return b;
+  }));
+  $('#dl-go').textContent = 'Make download';
+  $('#dl-go').disabled = false;
+  $('#dl-cancel').hidden = true;
+  updateEstimate();
+}
+$('#dl-from').addEventListener('change', renderDownloadSetup);
+$('#dl-to').addEventListener('change', renderDownloadSetup);
+
+/** Characters on each page (the text is read without OCR here; unknown pages use the average). */
+async function pageChars(pages, token) {
+  const b = reader.book;
+  const avg = reader.avgPageChars();
+  const out = [];
+  for (const p of pages) {
+    if (token !== dl.estToken) return null;
+    let n = reader.contents.get(p)?.text.length;
+    if (n == null) {
+      try { n = (await books.pageText(b, p, false)).length || avg; } catch { n = avg; }
+    }
+    out.push(n);
+  }
+  return out;
+}
+
+async function updateEstimate() {
+  const token = ++dl.estToken;
+  const box = $('#dl-estimate');
+  const scope = dlScopes().find((x) => x.id === dl.scope);
+  box.replaceChildren(el('div', { class: 'muted small' }, 'Working out the size…'));
+  const chars = await pageChars(scope.pages, token);
+  if (!chars) return;
+  const total = chars.reduce((a, b) => a + b, 0);
+  const caps = await exporter.capabilities();
+  const fast = dl.format === 'audio' || caps.fastVideo;
+  const e = exporter.estimate({
+    chars: total, sentences: Math.max(1, Math.round(total / 90)), speed: dl.speed, format: dl.format,
+    charsPerSecond: reader.charsPerSecond, makeSpeed: reader.speedOfMaking(), fast,
+  });
+  dl.est = { ...e, chars, pages: scope.pages, scope };
+  const mb = e.bytes / 1e6;
+  const rows = [
+    ['Length', `about ${fmtTime(e.audioSecs)}`],
+    ['Time to make', `about ${fmtTime(e.makeSecs)}`],
+    ['File size', `about ${mb < 1 ? '1' : Math.round(mb)} MB`],
+  ];
+  const notes = [];
+  if (dl.format === 'video' && !caps.fastVideo && caps.record) notes.push('This phone records the video in real time, so making it takes about as long as the video itself, after the audio is made.');
+  if (dl.format === 'video' && !caps.fastVideo && !caps.record) notes.push('This browser can’t make videos. Choose Audio only.');
+  if (!reader.renderSpeed) notes.push('Times are a guess until this phone has made some audio; they get more accurate after you listen for a bit.');
+  if (dl.format === 'video' && e.audioSecs > 3 * 3600) notes.push('Very long videos may be too big for the phone’s memory. Try one chapter at a time.');
+  box.replaceChildren(
+    ...rows.map(([k, v]) => el('div', { class: 'est-row' }, el('span', {}, k), el('b', {}, v))),
+    ...notes.map((n) => el('p', { class: 'muted small' }, n)));
+  $('#dl-go').disabled = dl.format === 'video' && !caps.fastVideo && !caps.record;
+}
+
+$('#dl-back').addEventListener('click', () => { show('reader'); renderReader(true); });
+
+$('#dl-go').addEventListener('click', async () => {
+  if (dl.result) return saveDownload(dl.result);
+  if (!dl.est) return;
+  const unlocked = dl.format === 'video' ? exporter.unlockForRecording() : null; // needs the tap
+  const b = reader.book;
+  const est = dl.est;
+  if (reader.playing) reader.pause();
+  if (reader.prepareTarget) reader.cancelPrepare();
+  const abort = new AbortController();
+  dl.job = { abort };
+  $('#dl-setup').hidden = true;
+  $('#dl-progress').hidden = false;
+  $('#dl-cancel').hidden = false;
+  $('#dl-go').hidden = true;
+  $('#dl-bar').style.width = '0%';
+  $('#dl-stage').textContent = 'Loading the voice…';
+  $('#dl-left').textContent = `About ${fmtTime(est.makeSecs)} to go`;
+  reader.requestWakeLock();
+  const started = Date.now();
+  try {
+    await reader.ensureVoice();
+    const scopeName = est.scope.id === 'chapter' ? b.chapters[chapterAt(b, est.pages[0])].title
+      : est.scope.id === 'page' ? `Page ${est.pages[0] + 1}`
+      : est.scope.id === 'book' ? 'Whole book' : est.scope.sub;
+    const result = await exporter.make({
+      tts: reader.tts, title: b.title, speed: dl.speed, format: dl.format, signal: abort.signal, unlocked,
+      onSpeed: (x) => reader.noteRenderSpeed(x),
+      chapterOf: (p) => { const i = chapterAt(b, p); return i >= 0 ? b.chapters[i].title : null; },
+      pages: est.pages.map((p, k) => ({ index: p, chars: est.chars[k], load: () => books.pageText(b, p) })),
+      onProgress: ({ fraction, page, pages, stage }) => {
+        $('#dl-bar').style.width = `${Math.round(fraction * 100)}%`;
+        $('#dl-stage').textContent = stage === 'recording' ? `Recording the video · ${Math.round(fraction * 100)}%` : `Making the reading · page ${page} of ${pages}`;
+        const spent = (Date.now() - started) / 1000;
+        // The real-time video method records for as long as the video lasts, after the audio is made.
+        const recordPart = dl.format === 'video' && !exporter.capabilitiesSync()?.fastVideo ? est.audioSecs : 0;
+        let left;
+        if (stage === 'recording') left = est.audioSecs * (1 - fraction);
+        else {
+          const makeTotal = fraction > 0.04 ? spent / fraction : est.makeSecs - recordPart;
+          left = makeTotal - spent + recordPart;
+        }
+        $('#dl-left').textContent = `About ${fmtTime(Math.max(1, left))} to go`;
+      },
+    });
+    const rec = {
+      id: db.newId(), title: `${b.title} · ${scopeName}`, kind: dl.format, blob: result.blob, ext: result.ext, mime: result.mime,
+      seconds: est.audioSecs, size: result.blob.size, speed: dl.speed, created: Date.now(),
+    };
+    try { await db.put('downloads', rec, rec.id); } catch {}
+    dl.result = rec;
+    $('#dl-progress').hidden = true;
+    $('#dl-done').hidden = false;
+    $('#dl-done-info').textContent = `${rec.kind === 'video' ? 'Video' : 'Audio'} · ${fmtTime(rec.seconds)} · ${(rec.size / 1e6).toFixed(1)} MB`;
+    $('#dl-done-hint').textContent = rec.kind === 'video'
+      ? 'Tap Save to Photos, then choose Save Video. It’s also kept under Downloads in your library.'
+      : 'Tap Save to Files, then choose where to keep it. It’s also kept under Downloads in your library.';
+    $('#dl-go').hidden = false;
+    $('#dl-go').replaceChildren(iconEl('share', 20), el('span', {}, rec.kind === 'video' ? 'Save to Photos' : 'Save to Files'));
+    $('#dl-cancel').hidden = true;
+  } catch (err) {
+    $('#dl-progress').hidden = true;
+    $('#dl-setup').hidden = false;
+    $('#dl-go').hidden = false;
+    $('#dl-cancel').hidden = true;
+    if (err.name !== 'AbortError') toast('Couldn’t make the download. ' + (err.message || ''));
+    renderDownloadSetup();
+  } finally {
+    dl.job = null;
+    reader.releaseWakeLock();
+  }
+});
+
+$('#dl-cancel').addEventListener('click', () => dl.job?.abort.abort());
+
+function fileName(rec) {
+  return `${rec.title.replace(/[^\p{L}\p{N} .,()'_-]+/gu, ' - ').replace(/\s+/g, ' ').replace(/( - )+/g, ' - ').trim().slice(0, 80)}.${rec.ext}`;
+}
+
+async function saveDownload(rec) {
+  const r = await exporter.saveFile(rec.blob, fileName(rec), rec.mime);
+  if (r === 'downloaded') toast('Saved to your Downloads folder.');
+}
+
+async function renderDownloads() {
+  let list = [];
+  try { list = (await db.all('downloads')).sort((a, b) => b.created - a.created); } catch {}
+  $('#downloads-section').hidden = !list.length;
+  $('#download-list').replaceChildren(...list.map((rec) => {
+    const more = el('button', { class: 'icon-btn', 'aria-label': 'More' }, iconEl('more'));
+    more.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const v = await sheet({
+        title: rec.title,
+        items: [
+          { label: rec.kind === 'video' ? 'Save to Photos' : 'Save to Files', value: 'save' },
+          { label: 'Delete', value: 'delete', danger: true },
+        ],
+      });
+      if (v === 'save') saveDownload(rec);
+      else if (v === 'delete') { await db.del('downloads', rec.id); renderDownloads(); }
+    });
+    const date = new Date(rec.created).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    const row = el('li', { class: 'book' },
+      el('div', { class: 'book-cover' }, iconEl(rec.kind === 'video' ? 'video' : 'audio')),
+      el('div', { class: 'book-info' },
+        el('div', { class: 'book-title' }, rec.title),
+        el('div', { class: 'book-sub' }, `${rec.kind === 'video' ? 'Video' : 'Audio'} · ${fmtTime(rec.seconds)} · ${(rec.size / 1e6).toFixed(1)} MB · ${date}`)),
+      more);
+    row.addEventListener('click', () => saveDownload(rec));
+    return row;
+  }));
+}
+
+$('#download-btn').addEventListener('click', openDownload);
+
 // ---------------- Start ----------------
 
 async function start() {
   try { await navigator.storage?.persist?.(); } catch {}
+  hydrateIcons();
   await books.ensureWelcome();
   await renderLibrary();
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
