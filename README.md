@@ -58,6 +58,7 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 | `web/js/export.js` | Downloads: highlighted-text video (H.264 + AAC MP4, or real-time recording) and MP3 audio, with estimates |
 | `web/js/voice-engine.js`, `web/js/encode-worker.js` | Voice worker wrapper and MP3 encoding in the background |
 | `web/js/icons.js` | The app's line icons |
+| `web/js/version.js` | The version number shown in the library's corner (bump it with each release) |
 | `web/js/text.js` | Reading order for two-column pages, drops page numbers and headers, paragraphs, sentence splitting |
 | `web/js/pdfdoc.js` | PDF text and page rendering (pdf.js) |
 | `web/js/ocr.js` | Text recognition (Tesseract) |
