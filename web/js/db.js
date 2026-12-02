@@ -3,7 +3,8 @@
 //  files   key bookId → PDF Blob
 //  images  key `${bookId}:${page}` → JPEG Blob (scanned pages)
 //  texts   key `${bookId}:${page}` → page text (string)
-//  audio   key `${voice}:${bookId}:${page}` → {blob (MP3), to, starts, duration, created}
+//  audio   key `${voice}:${bookId}:${page}` (a page's audio from its first sentence) or
+//          `${voice}:${bookId}:${page}:${from}` (a piece starting later) → {blob (MP3), from, to, starts, duration, created}
 //  downloads {id, title, kind:'video'|'audio', blob, ext, mime, seconds, created}
 
 const DB_NAME = 'pocketreader';
@@ -51,6 +52,15 @@ export const put = (store, value, key) => tx(store, 'readwrite', (s) => (store =
 export const del = (store, key) => tx(store, 'readwrite', (s) => s.delete(key));
 export const all = (store) => tx(store, 'readonly', (s) => s.getAll());
 export const keys = (store) => tx(store, 'readonly', (s) => s.getAllKeys());
+
+/** [key, value] pairs whose keys lie between `lower` and `upper` (inclusive). */
+export async function range(store, lower, upper) {
+  const db = await open();
+  const s = db.transaction(store, 'readonly').objectStore(store);
+  const r = IDBKeyRange.bound(lower, upper);
+  const [ks, vs] = await Promise.all([wrap(s.getAllKeys(r)), wrap(s.getAll(r))]);
+  return ks.map((k, i) => [k, vs[i]]);
+}
 
 /** Deletes every key in `store` that starts with `prefix`. */
 export async function delPrefix(store, prefix) {
