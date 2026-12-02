@@ -27,10 +27,18 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 
 - **Open PDF:** pick a PDF from Files. If a page has no text layer (a scanned PDF), it's read with OCR.
 - **Scan pages:** take photos (or pick them from Photos). It finds the page edges, straightens the page and evens out shadows. You can drag the corners, turn the page, or reorder pages. Then the words are recognized on the phone (Tesseract) and saved as a book.
-- **Listening with the screen locked:** a natural neural voice (Piper) runs on the phone. It turns the book into real audio a few pages ahead of you, and that audio plays through the normal media player. So it keeps going with the screen locked, and you get lock-screen and headphone controls (play/pause, skip 15 s).
+- **Listening with the screen locked:** a natural neural voice (Piper) runs on the phone. It turns the book into real audio (compressed MP3, so it takes little space) a few pages ahead of you, and that audio plays through the normal media player. So it keeps going with the screen locked, and you get lock-screen and headphone controls (play/pause, skip 15 s).
   - The first time you press play, the voice downloads once (about 60 MB).
   - The status line shows how much audio is ready ahead. **⋯ › Get ready to listen** makes 15 minutes to 2 hours of audio in advance. Do this before a walk or a drive, so you can lock the phone right away.
 - **Chapters:** found from the PDF's bookmarks, or from headings like "Chapter 3", "Part II" or "Prologue" at the top of pages (contents pages are ignored). Open **⋯ › Chapters…** or tap the chapter name above the text, then tick the chapters you want and tap **Read**. Reading skips the chapters you didn't pick. You can add, rename or remove chapters yourself (handy for scans), and the sleep timer can stop at the end of a chapter.
+- **Listening fast without breaks:** the app measures how quickly your phone makes audio. If you listen faster than that (say 3× on a phone that makes audio at 2×), pressing play offers to **build up** audio first. It shows how long that takes, then starts by itself and never has to stop and wait. **⋯ › Get ready to listen** shows how long each choice takes to prepare, too.
+- **Downloads:** tap the download button at the top of a book. You choose:
+  - **What to include:** this page, this chapter, the chapters you picked, a page range, or the whole book.
+  - **Format:** a **video** (the text, with each sentence highlighted as it's read; it saves to Photos through the share sheet's **Save Video**) or **audio only** (MP3; it saves to Files).
+  - **Speed:** the reading speed for the download.
+
+  Before you start, it shows the length, how long it will take to make, and the file size. Finished downloads stay under **Downloads** in the library, so you can save them again.
+  - Videos are made much faster than real time where the browser can encode video directly (WebCodecs). Otherwise the video is recorded in real time, and the estimate says so.
 - **Reading:** the sentence being read is highlighted, and you can tap any sentence to jump there. Speed runs from 0.75× to 3×. There's a sleep timer, a "stop after page" option, and an estimate of the time left. Each book remembers its place.
 - **Voices:** pick from about ten English voices (US and UK) under **⋯ › Voice**. The **iPhone voice** option uses Apple's built-in voices with no download, but iOS stops it when the screen locks.
 
@@ -47,6 +55,9 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 | `web/js/player.js` | Reading engine: makes audio ahead, plays it with lock-screen controls, sleep timer, speed, position saving |
 | `web/js/tts-worker.js` | Piper neural voice (ONNX Runtime + espeak-ng phonemizer) running in a background worker |
 | `web/js/chapters.js` | Finding chapters (bookmarks or headings) and which pages belong to the chosen chapters |
+| `web/js/export.js` | Downloads: highlighted-text video (H.264 + AAC MP4, or real-time recording) and MP3 audio, with estimates |
+| `web/js/voice-engine.js`, `web/js/encode-worker.js` | Voice worker wrapper and MP3 encoding in the background |
+| `web/js/icons.js` | The app's line icons |
 | `web/js/text.js` | Reading order for two-column pages, drops page numbers and headers, paragraphs, sentence splitting |
 | `web/js/pdfdoc.js` | PDF text and page rendering (pdf.js) |
 | `web/js/ocr.js` | Text recognition (Tesseract) |
@@ -54,7 +65,7 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 | `web/js/books.js`, `web/js/db.js` | Library and on-phone storage (IndexedDB) |
 | `web/js/app.js`, `web/index.html`, `web/css/app.css` | Screens |
 | `web/sw.js` | Offline support |
-| `web/vendor/` | Copies of pdf.js, Tesseract, ONNX Runtime Web and the Piper phonemizer, so the app doesn't depend on other websites (voices still download from Hugging Face) |
+| `web/vendor/` | Copies of pdf.js, Tesseract, ONNX Runtime Web, the Piper phonemizer, an MP3 encoder (lamejs) and an MP4 muxer, so the app doesn't depend on other websites (voices still download from Hugging Face) |
 
 ---
 

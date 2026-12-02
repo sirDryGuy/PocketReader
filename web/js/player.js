@@ -1,6 +1,6 @@
 // The reading engine.
 //
-// Natural voices are turned into real audio files (WAV) on the phone, a few pages ahead of the
+// Natural voices are turned into real audio files (MP3) on the phone, a few pages ahead of the
 // listener, and played through one <audio> element. Because it's ordinary media playback, iOS keeps
 // it going with the screen locked and shows lock-screen / headphone controls, like music.
 //
@@ -12,85 +12,14 @@ import { pageText } from './books.js';
 import { pageContent, sentenceText, speakable } from './text.js';
 import { voiceById, SYSTEM_VOICE, DEFAULT_VOICE } from './voices.js';
 import { chapterAt, pageAllowed } from './chapters.js';
+import { TTSWorker, Mp3Stream, MP3_DELAY, silentWavURL, settings, saveSettings } from './voice-engine.js';
 
 const SENTENCE_GAP = 0.12;   // seconds of silence after a sentence
 const PARAGRAPH_GAP = 0.45;  // …after a paragraph
 const PAGE_GAP = 0.6;        // …after a page
-const AHEAD_PLAYING = 20 * 60; // keep this many seconds of audio ready while playing
+const AHEAD_PLAYING = 20 * 60; // keep this many seconds of listening ready while playing
 const URGENT = 12;           // below this many seconds ready, render small pieces to start sooner
 const ICON = new URL('../icons/icon-512.png', import.meta.url).href;
-
-function settings() {
-  try { return JSON.parse(localStorage.getItem('pr-settings') || '{}'); } catch { return {}; }
-}
-function saveSettings(patch) {
-  try { localStorage.setItem('pr-settings', JSON.stringify({ ...settings(), ...patch })); } catch {}
-}
-
-function encodeWAV(chunks, total, sampleRate) {
-  const buf = new ArrayBuffer(44 + total * 2);
-  const v = new DataView(buf);
-  const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
-  str(0, 'RIFF'); v.setUint32(4, 36 + total * 2, true); str(8, 'WAVE');
-  str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
-  str(36, 'data'); v.setUint32(40, total * 2, true);
-  let o = 44;
-  for (const c of chunks) {
-    if (typeof c === 'number') { o += c * 2; continue; } // silence (already zero)
-    for (let i = 0; i < c.length; i++, o += 2) {
-      const s = Math.max(-1, Math.min(1, c[i]));
-      v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
-    }
-  }
-  return new Blob([buf], { type: 'audio/wav' });
-}
-
-function silentWavURL() {
-  const blob = encodeWAV([2205], 2205, 22050);
-  return URL.createObjectURL(blob);
-}
-
-class TTSWorker {
-  constructor() {
-    this.w = new Worker(new URL('./tts-worker.js', import.meta.url), { type: 'module' });
-    this.pending = new Map();
-    this.seq = 0;
-    this.onProgress = null;
-    this.loadWaiter = null;
-    this.w.onmessage = (e) => {
-      const m = e.data;
-      if (m.type === 'progress') this.onProgress?.(m.loaded, m.total);
-      else if (m.type === 'ready') { this.loadWaiter?.resolve(); this.loadWaiter = null; }
-      else if (m.type === 'audio') { this.pending.get(m.id)?.resolve(m); this.pending.delete(m.id); }
-      else if (m.type === 'error') {
-        const err = new Error(m.message);
-        if (m.id != null && this.pending.has(m.id)) { this.pending.get(m.id).reject(err); this.pending.delete(m.id); }
-        else if (this.loadWaiter) { this.loadWaiter.reject(err); this.loadWaiter = null; }
-      }
-    };
-    this.w.onerror = (e) => {
-      const err = new Error(e.message || 'Voice engine crashed');
-      this.loadWaiter?.reject(err); this.loadWaiter = null;
-      for (const p of this.pending.values()) p.reject(err);
-      this.pending.clear();
-    };
-  }
-  load(voice) {
-    return new Promise((resolve, reject) => {
-      this.loadWaiter = { resolve, reject };
-      this.w.postMessage({ type: 'load', voice });
-    });
-  }
-  speak(text) {
-    const id = ++this.seq;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.w.postMessage({ type: 'speak', id, text });
-    });
-  }
-  terminate() { this.w.terminate(); }
-}
 
 export class Reader extends EventTarget {
   constructor() {
@@ -115,6 +44,8 @@ export class Reader extends EventTarget {
     this.pumping = false;
     this.voiceReady = null;
     this.charsPerSecond = s.cps || 14;
+    this.renderSpeed = s.renderSpeed || 0; // seconds of audio this phone makes per second (0 = not measured yet)
+    this.buildTarget = 0;      // audio seconds to build up before playing starts by itself
 
     this.audio = document.createElement('audio');
     this.audio.setAttribute('playsinline', '');
@@ -293,6 +224,7 @@ export class Reader extends EventTarget {
 
   pause() {
     this.playing = false;
+    if (this.buildTarget) { this.buildTarget = 0; this.releaseWakeLock(); }
     this.waiting = false;
     this.switching = false;
     this.audio.pause();
@@ -502,21 +434,22 @@ export class Reader extends EventTarget {
 
   /** Seconds of audio ready from the current position onward, and where the ready audio runs out. */
   async readyAhead() {
-    let secs = 0;
+    let secs = 0, audio = 0;
     let pos = { page: this.page, sentence: this.sentence };
     const c0 = await this.content(pos.page);
     if (pos.sentence >= c0.sentences.length) pos = await this.nextPos(pos.page, Math.max(-1, c0.sentences.length - 1));
     let first = true;
     for (let guard = 0; guard < 400 && pos; guard++) {
       const seg = await this.findSegment(pos.page, pos.sentence, false);
-      if (!seg) return { secs, gap: pos };
+      if (!seg) return { secs, audio, gap: pos };
       const startT = first && this.current === seg ? this.audio.currentTime : seg.starts[pos.sentence - seg.from] || 0;
       secs += (seg.duration - startT) / this.rate;
+      audio += seg.duration - startT;
       first = false;
-      if (this.stopPage() != null && seg.page + 1 >= this.stopPage()) return { secs, gap: null };
+      if (this.stopPage() != null && seg.page + 1 >= this.stopPage()) return { secs, audio, gap: null };
       pos = await this.nextPos(seg.page, seg.to);
     }
-    return { secs, gap: null };
+    return { secs, audio, gap: null };
   }
 
   stopPage() { return this.book?.stopAfterPage ?? null; }
@@ -526,14 +459,24 @@ export class Reader extends EventTarget {
     if (this.pumping || this.mode() !== 'neural') return;
     this.pumping = true;
     try {
-      while (this.book && (this.playing || this.prepareTarget)) {
+      while (this.book && (this.playing || this.prepareTarget || this.buildTarget)) {
         const gen = this.gen;
         const book = this.book;
-        const { secs, gap } = await this.readyAhead();
-        const target = Math.max(this.prepareTarget, this.playing ? AHEAD_PLAYING : 0);
+        const { secs, audio, gap } = await this.readyAhead();
+        // Targets are in seconds of audio (at normal speed).
+        const target = Math.max(this.prepareTarget, this.buildTarget, this.playing ? AHEAD_PLAYING * this.rate : 0);
         this.readySecs = secs;
+        this.readyAudio = audio;
         this.emit('ready');
-        if (!gap || secs >= target) {
+        if (this.buildTarget && (!gap || audio >= this.buildTarget)) {
+          // Built up enough: start playing by itself.
+          this.buildTarget = 0;
+          this.releaseWakeLock();
+          this.setStatus('');
+          this.play();
+          continue;
+        }
+        if (!gap || audio >= target) {
           if (this.prepareTarget) { this.prepareTarget = 0; this.releaseWakeLock(); this.setStatus(gap ? '' : 'Ready to the end.'); }
           break;
         }
@@ -543,6 +486,7 @@ export class Reader extends EventTarget {
           this.setStatus('Couldn’t load the voice: ' + err.message + ' Check your connection, or pick the iPhone voice in the menu.');
           if (this.playing) this.pause();
           this.prepareTarget = 0;
+          this.buildTarget = 0;
           break;
         }
         if (book !== this.book) break;
@@ -574,33 +518,39 @@ export class Reader extends EventTarget {
       while (to + 1 < n && chars + len(to + 1) <= 160) { to++; chars += len(to); }
     }
     if (this.waiting && page === this.page) this.setStatus('Preparing audio…');
-    const chunks = [];
     const starts = [];
-    let total = 0, rate = 22050, chars = 0;
+    let total = 0, rate = 22050, chars = 0, busy = 0, made = 0;
+    let mp3 = null;
+    const abandon = () => { mp3?.cancel(); };
     for (let i = from; i <= to; i++) {
-      if (book !== this.book) return;
-      if (gen !== this.gen && (page < this.page || page > this.page + 3)) return; // listener moved away
+      if (book !== this.book) return abandon();
+      if (gen !== this.gen && (page < this.page || page > this.page + 3)) return abandon(); // listener moved away
       // The listener is waiting for different audio: drop this job so theirs starts sooner.
-      if (this.waiting && this.playing && !(page === this.page && from <= this.sentence && this.sentence <= to)) return;
+      if (this.waiting && this.playing && !(page === this.page && from <= this.sentence && this.sentence <= to)) return abandon();
       const text = speakable(sentenceText(c, i));
-      starts.push(total / rate);
+      starts.push(i === from ? 0 : total / rate + MP3_DELAY);
       let pcm = new Float32Array(0);
       if (/[\p{L}\p{N}]/u.test(text)) {
+        const t0 = performance.now();
         const out = await this.tts.speak(text);
+        busy += (performance.now() - t0) / 1000;
         pcm = out.pcm; rate = out.sampleRate;
-        if (i === from) starts[0] = 0;
+        made += pcm.length / rate;
       }
+      if (!mp3) mp3 = new Mp3Stream(rate);
       chars += text.length;
-      chunks.push(pcm); total += pcm.length;
+      if (pcm.length) mp3.push(pcm);
+      total += pcm.length;
       const gap = Math.round(rate * (i === n - 1 ? PAGE_GAP : c.paragraphEnds.has(i) ? PARAGRAPH_GAP : SENTENCE_GAP));
-      chunks.push(gap); total += gap;
+      mp3.silence(gap); total += gap;
     }
-    const duration = total / rate;
+    const duration = total / rate + MP3_DELAY;
     if (duration > 3 && chars > 40) {
-      this.charsPerSecond = this.charsPerSecond * 0.8 + (chars / duration) * 0.2;
+      this.charsPerSecond = this.charsPerSecond * 0.8 + (chars / (total / rate)) * 0.2;
       saveSettings({ cps: this.charsPerSecond });
     }
-    const blob = encodeWAV(chunks, total, rate);
+    if (made > 2 && busy > 0.2) this.noteRenderSpeed(made / busy);
+    const blob = await mp3.finish();
     if (book !== this.book) return;
     const seg = { page, from, to, starts, duration, url: URL.createObjectURL(blob), full: from === 0 && to === n - 1 };
     if (seg.full) {
@@ -616,10 +566,10 @@ export class Reader extends EventTarget {
     this.emit('ready');
   }
 
-  /** "Get ready to listen": render `minutes` of audio ahead, even while paused. */
-  async prepare(minutes) {
+  /** "Get ready to listen": make `audioSecs` of audio (at normal speed) ahead, even while paused. */
+  async prepare(audioSecs) {
     if (this.mode() !== 'neural') return;
-    this.prepareTarget = minutes * 60;
+    this.prepareTarget = audioSecs;
     this.setStatus('Getting ready…');
     this.requestWakeLock();
     this.pump();
@@ -627,8 +577,58 @@ export class Reader extends EventTarget {
 
   cancelPrepare() {
     this.prepareTarget = 0;
+    this.buildTarget = 0;
     this.releaseWakeLock();
     this.setStatus('');
+    this.emit();
+  }
+
+  /** Builds up `audioSecs` of audio, then starts playing by itself. Call from a tap. */
+  buildUp(audioSecs) {
+    if (!this.book) return;
+    this.unlockAudio();
+    this.buildTarget = audioSecs;
+    this.requestWakeLock();
+    this.emit();
+    this.pump();
+  }
+
+  noteRenderSpeed(x) {
+    this.renderSpeed = this.renderSpeed ? this.renderSpeed * 0.7 + x * 0.3 : x;
+    saveSettings({ renderSpeed: this.renderSpeed });
+  }
+
+  /** Measured (or guessed) seconds of audio this phone makes per second. */
+  speedOfMaking() { return this.renderSpeed || 2.5; }
+
+  /** Rough characters per page in this book, from the pages read so far. */
+  avgPageChars() {
+    const known = [...this.contents.values()].filter((x) => x.sentences.length);
+    return known.length ? known.reduce((s, x) => s + x.text.length, 0) / known.length : 1800;
+  }
+
+  /** Seconds of audio (normal speed) for `chars` characters of text. */
+  audioFor(chars) { return chars / this.charsPerSecond; }
+
+  /**
+   * What it takes to listen to the rest of what's chosen (picked chapters, stop page, or the book)
+   * without breaks at the current speed. {scopeAudio, ready, needAudio, waitSecs, label}
+   */
+  async headStartPlan() {
+    const { audio } = await this.readyAhead();
+    const R = this.speedOfMaking(), S = this.rate;
+    const scopeAudio = this.audioFor(this.charsLeft());
+    // Playback never catches up if (head start) ≥ total × (1 − R/S).
+    const need = S > R ? Math.min(scopeAudio, scopeAudio * (1 - R / S) * 1.1 + 20) : Math.min(scopeAudio, 15);
+    const waitSecs = Math.max(0, need - audio) / R;
+    const label = this.book.selected ? 'the chapters you picked' : this.book.stopAfterPage ? `page ${this.book.stopAfterPage}` : 'the end of the book';
+    return { scopeAudio, ready: audio, needAudio: need, waitSecs, label, R, S };
+  }
+
+  /** Seconds it will take to have `audioSecs` of audio ready from here. */
+  async timeToMake(audioSecs) {
+    const { audio } = await this.readyAhead();
+    return Math.max(0, audioSecs - audio) / this.speedOfMaking();
   }
 
   async requestWakeLock() {
@@ -763,16 +763,22 @@ export class Reader extends EventTarget {
   /** Rough seconds left in the book (or to the stop page) at the current speed. */
   secondsLeft() {
     if (!this.book) return 0;
-    const c = this.contents.get(this.page);
-    if (!c) return 0;
+    return this.charsLeft() / this.charsPerSecond / this.rate;
+  }
+
+  /** Characters left from the current sentence to the end of what's chosen (estimated for unread pages). */
+  charsLeft(fromPage = this.page, fromSentence = this.sentence) {
+    if (!this.book) return 0;
+    const c = this.contents.get(fromPage);
     let chars = 0;
-    for (let i = this.sentence; i < c.sentences.length; i++) chars += c.sentences[i].end - c.sentences[i].start;
-    const known = [...this.contents.values()].filter((x) => x.sentences.length);
-    const avg = known.length ? known.reduce((s, x) => s + x.text.length, 0) / known.length : 1800;
+    if (c) for (let i = fromSentence; i < c.sentences.length; i++) chars += c.sentences[i].end - c.sentences[i].start;
+    const avg = this.avgPageChars();
     const end = this.stopPage() ?? this.book.pageCount;
-    let pages = 0;
-    for (let p = this.page + 1; p < end; p++) if (pageAllowed(this.book, p)) pages++;
-    chars += pages * avg;
-    return chars / this.charsPerSecond / this.rate;
+    for (let p = fromPage + 1; p < end; p++) {
+      if (!pageAllowed(this.book, p)) continue;
+      const k = this.contents.get(p);
+      chars += k ? k.text.length : avg;
+    }
+    return chars;
   }
 }

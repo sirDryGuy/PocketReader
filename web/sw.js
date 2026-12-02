@@ -1,13 +1,13 @@
 // Offline support: the app files are cached so Pocket Reader opens without internet.
 // App code: network first (so updates arrive), falling back to the cache.
 // Big library files (vendor/): cache first, since they never change at the same address.
-const VERSION = 'v2';
+const VERSION = 'v3';
 const APP = `app-${VERSION}`;
 const LIBS = 'libs-v1';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
   'js/app.js', 'js/books.js', 'js/chapters.js', 'js/db.js', 'js/imaging.js', 'js/ocr.js', 'js/pdfdoc.js', 'js/player.js', 'js/text.js',
-  'js/tts-worker.js', 'js/voices.js',
+  'js/tts-worker.js', 'js/voices.js', 'js/voice-engine.js', 'js/encode-worker.js', 'js/export.js', 'js/icons.js',
 ];
 
 self.addEventListener('install', (e) => {

@@ -190,5 +190,7 @@ Go back to your library and tap Scan. Take a photo of each page. Pocket Reader f
 
 Already have a PDF? Tap Open PDF and pick it from Files.
 
+To keep a reading, tap the download button at the top of a book. You can save a video of the text, with each sentence highlighted as it is read, to your Photos, or save just the audio to Files.
+
 Tip: add Pocket Reader to your Home Screen from the Safari share button, so it opens full screen like a normal app.`,
 ];

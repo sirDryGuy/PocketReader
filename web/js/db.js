@@ -3,16 +3,18 @@
 //  files   key bookId → PDF Blob
 //  images  key `${bookId}:${page}` → JPEG Blob (scanned pages)
 //  texts   key `${bookId}:${page}` → page text (string)
-//  audio   key `${voice}:${bookId}:${page}` → {blob, starts, ends, duration, sig, created}
+//  audio   key `${voice}:${bookId}:${page}` → {blob (MP3), to, starts, duration, created}
+//  downloads {id, title, kind:'video'|'audio', blob, ext, mime, seconds, created}
 
 const DB_NAME = 'pocketreader';
-const STORES = ['books', 'files', 'images', 'texts', 'audio'];
+const DB_VERSION = 2;
+const STORES = ['books', 'files', 'images', 'texts', 'audio', 'downloads'];
 let dbp = null;
 
 function open() {
   if (dbp) return dbp;
   dbp = new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       for (const s of STORES) {

@@ -22,18 +22,23 @@
 <section id="library" class="screen">
   <header class="bar">
     <h1>Pocket Reader</h1>
-    <button class="icon-btn" id="lib-menu-btn" aria-label="Settings">⋯</button>
+    <button class="icon-btn" id="lib-menu-btn" aria-label="Settings" data-icon="more"></button>
   </header>
   <main class="scroll">
     <div class="add-row">
       <label class="add-btn">
         <input type="file" id="pick-pdf" accept="application/pdf,.pdf" hidden>
-        <span class="add-ico">📄</span><span>Open PDF</span>
+        <span class="add-ico" data-icon="file" data-size="28"></span><span>Open PDF</span>
       </label>
-      <button class="add-btn" id="scan-btn"><span class="add-ico">📷</span><span>Scan pages</span></button>
+      <button class="add-btn" id="scan-btn"><span class="add-ico" data-icon="camera" data-size="28"></span><span>Scan pages</span></button>
     </div>
+    <h3 class="section-title">Books</h3>
     <ul id="book-list" class="book-list"></ul>
     <p id="lib-empty" class="muted center" hidden>No books yet. Open a PDF or scan some pages.</p>
+    <div id="downloads-section" hidden>
+      <h3 class="section-title">Downloads</h3>
+      <ul id="download-list" class="book-list"></ul>
+    </div>
     <p id="install-hint" class="hint" hidden>
       Tip: tap the Share button in Safari, then <b>Add to Home Screen</b>, so Pocket Reader opens full screen like an app.
     </p>
@@ -43,12 +48,13 @@
 <!-- Reader -->
 <section id="reader" class="screen" hidden>
   <header class="bar">
-    <button class="icon-btn" id="back-btn" aria-label="Library">‹</button>
+    <button class="icon-btn" id="back-btn" aria-label="Library" data-icon="back"></button>
     <h2 id="book-title" class="title"></h2>
-    <button class="icon-btn" id="reader-menu-btn" aria-label="Menu">⋯</button>
+    <button class="icon-btn" id="download-btn" aria-label="Download" data-icon="download"></button>
+    <button class="icon-btn" id="reader-menu-btn" aria-label="Menu" data-icon="more"></button>
   </header>
   <main class="scroll" id="page-scroll">
-    <button id="chapter-label" class="chapter-label" hidden></button>
+    <button id="chapter-label" class="chapter-label" hidden><span id="chapter-text"></span><span data-icon="forward" data-size="16"></span></button>
     <div id="page-text" class="page-text"></div>
     <div id="page-image-wrap" class="page-image" hidden></div>
   </main>
@@ -61,10 +67,10 @@
     <input type="range" id="page-slider" min="1" max="1" value="1" aria-label="Page">
     <div class="buttons">
       <button id="speed-btn" class="pill" aria-label="Speed">1×</button>
-      <button id="prev-btn" class="round" aria-label="Back one sentence">⏮</button>
-      <button id="play-btn" class="play" aria-label="Play">▶</button>
-      <button id="next-btn" class="round" aria-label="Ahead one sentence">⏭</button>
-      <button id="sleep-btn" class="pill" aria-label="Sleep timer">☾</button>
+      <button id="prev-btn" class="round" aria-label="Back one sentence" data-icon="prev" data-size="26"></button>
+      <button id="play-btn" class="play" aria-label="Play"></button>
+      <button id="next-btn" class="round" aria-label="Ahead one sentence" data-icon="next" data-size="26"></button>
+      <button id="sleep-btn" class="pill" aria-label="Sleep timer" data-icon="moon" data-size="18"><span id="sleep-text"></span></button>
     </div>
   </footer>
 </section>
@@ -72,9 +78,9 @@
 <!-- Chapters -->
 <section id="chapters" class="screen" hidden>
   <header class="bar">
-    <button class="icon-btn" id="ch-back" aria-label="Back to book">‹</button>
+    <button class="icon-btn" id="ch-back" aria-label="Back to book" data-icon="back"></button>
     <h2 class="title">Chapters</h2>
-    <button class="icon-btn" id="ch-menu" aria-label="Chapter options">⋯</button>
+    <button class="icon-btn" id="ch-menu" aria-label="Chapter options" data-icon="more"></button>
   </header>
   <main class="scroll">
     <p id="ch-note" class="muted small ch-note"></p>
@@ -82,13 +88,52 @@
     <div id="ch-empty" class="center" hidden>
       <p class="muted">No chapters found in this book.</p>
       <button class="pill" id="ch-find">Look for chapters</button>
-      <p class="muted small">You can also add your own: open a page, then ⋯ › Add a chapter here.</p>
+      <p class="muted small">You can also add your own: open a page, then open the menu and choose Add a chapter here.</p>
     </div>
   </main>
   <footer class="controls ch-foot">
     <button class="pill" id="ch-all">All</button>
     <button class="pill" id="ch-none">None</button>
     <button class="primary-btn" id="ch-play">Read selected</button>
+  </footer>
+</section>
+
+<!-- Download -->
+<section id="download" class="screen" hidden>
+  <header class="bar">
+    <button class="icon-btn" id="dl-back" aria-label="Back to book" data-icon="back"></button>
+    <h2 class="title">Download</h2>
+    <span class="bar-spacer"></span>
+  </header>
+  <main class="scroll">
+    <div id="dl-setup">
+      <h3 class="section-title">What to include</h3>
+      <div id="dl-scope" class="choice-list" role="radiogroup"></div>
+      <div id="dl-range" class="range-row" hidden>
+        <label>From page <input type="number" id="dl-from" min="1" inputmode="numeric"></label>
+        <label>to <input type="number" id="dl-to" min="1" inputmode="numeric"></label>
+      </div>
+      <h3 class="section-title">Format</h3>
+      <div id="dl-format" class="choice-list" role="radiogroup"></div>
+      <h3 class="section-title">Reading speed</h3>
+      <div id="dl-speed" class="segmented" role="radiogroup"></div>
+      <div id="dl-estimate" class="estimate"></div>
+    </div>
+    <div id="dl-progress" class="dl-progress" hidden>
+      <div id="dl-stage" class="dl-stage"></div>
+      <div class="bar-track"><div id="dl-bar" class="bar-fill"></div></div>
+      <div id="dl-left" class="muted small"></div>
+      <p class="muted small">Keep Pocket Reader open on this screen until it’s done.</p>
+    </div>
+    <div id="dl-done" class="dl-progress" hidden>
+      <div class="dl-stage">Your download is ready</div>
+      <div id="dl-done-info" class="muted small"></div>
+      <p id="dl-done-hint" class="muted small"></p>
+    </div>
+  </main>
+  <footer class="controls dl-foot">
+    <button class="pill" id="dl-cancel" hidden>Stop</button>
+    <button class="primary-btn" id="dl-go">Make download</button>
   </footer>
 </section>
 
@@ -103,11 +148,11 @@
     <div class="add-row">
       <label class="add-btn">
         <input type="file" id="take-photo" accept="image/*" capture="environment" hidden>
-        <span class="add-ico">📷</span><span>Take photo</span>
+        <span class="add-ico" data-icon="camera" data-size="28"></span><span>Take photo</span>
       </label>
       <label class="add-btn">
         <input type="file" id="pick-photos" accept="image/*" multiple hidden>
-        <span class="add-ico">🖼️</span><span>From Photos</span>
+        <span class="add-ico" data-icon="photos" data-size="28"></span><span>From Photos</span>
       </label>
     </div>
     <p class="muted small center">Tap a page to fix its corners or turn it.</p>
@@ -127,9 +172,9 @@
     <svg id="edit-svg"></svg>
   </div>
   <footer class="edit-tools">
-    <button class="pill" id="edit-rotate">↻ Turn</button>
-    <button class="pill" id="edit-full">Whole photo</button>
-    <button class="pill" id="edit-auto">Auto</button>
+    <button class="pill" id="edit-rotate" data-icon="rotate" data-size="18"><span>Turn</span></button>
+    <button class="pill" id="edit-full" data-icon="expand" data-size="18"><span>Whole photo</span></button>
+    <button class="pill" id="edit-auto" data-icon="check" data-size="18"><span>Auto</span></button>
   </footer>
 </section>
 
