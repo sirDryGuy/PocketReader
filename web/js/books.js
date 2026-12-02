@@ -3,6 +3,7 @@ import * as db from './db.js';
 import { openPDF, pdfTitle, pageTextLayer, renderPage, letterCount } from './pdfdoc.js';
 import { recognize } from './ocr.js';
 import { cleanPlain } from './text.js';
+import * as chapters from './chapters.js';
 
 const docs = new Map(); // bookId → Promise<PDFDocumentProxy>
 const inflight = new Map(); // `${id}:${page}` → Promise<string>
@@ -23,6 +24,8 @@ export async function addPDF(file) {
     id, kind: 'pdf', title: await pdfTitle(doc, name), pageCount: doc.numPages,
     created: Date.now(), opened: 0, page: 0, sentence: 0, stopAfterPage: null,
   };
+  book.chapters = await chapters.fromOutline(doc);
+  book.chaptersFrom = book.chapters.length ? 'bookmarks' : null;
   await db.put('files', file, id);
   await db.put('books', book);
   docs.set(id, Promise.resolve(doc));
@@ -40,6 +43,9 @@ export async function addScan(title, pages) {
     id, kind: 'scan', title, pageCount: pages.length,
     created: Date.now(), opened: 0, page: 0, sentence: 0, stopAfterPage: null,
   };
+  book.chapters = await chapters.fromText(async (i) => pages[i].text, pages.length);
+  book.chaptersChecked = true;
+  book.chaptersFrom = 'headings';
   await db.put('books', book);
   return book;
 }
@@ -76,6 +82,7 @@ export function closeDocs() {
 export function pageText(book, index, onOCR) {
   const key = `${book.id}:${index}`;
   if (inflight.has(key)) return inflight.get(key);
+  if (onOCR === false) return quickText(book, index);
   const p = (async () => {
     const cached = await db.get('texts', key);
     if (typeof cached === 'string') return cached;
@@ -95,6 +102,45 @@ export function pageText(book, index, onOCR) {
   inflight.set(key, p);
   p.finally(() => inflight.delete(key));
   return p;
+}
+
+/** A page's text without OCR (for scanning a whole book quickly). Image-only pages give ''. */
+async function quickText(book, index) {
+  const key = `${book.id}:${index}`;
+  const cached = await db.get('texts', key);
+  if (typeof cached === 'string') return cached;
+  if (book.kind !== 'pdf') return '';
+  const text = await pageTextLayer(await getDoc(book), index);
+  if (letterCount(text) < 40) return '';
+  await db.put('texts', text, key);
+  return text;
+}
+
+/**
+ * Finds chapters: the PDF's bookmarks first, then headings in the text.
+ * Saves them on the book and returns them.
+ */
+export async function findChapters(book, onProgress, shouldStop) {
+  let list = [];
+  let from = null;
+  if (book.kind === 'pdf') {
+    list = await chapters.fromOutline(await getDoc(book));
+    if (list.length) from = 'bookmarks';
+  }
+  if (!list.length) {
+    const found = await chapters.fromText((i) => pageText(book, i, false), book.pageCount, onProgress, shouldStop);
+    if (found == null) return null; // stopped
+    list = found;
+    from = 'headings';
+  }
+  // Keep the listener's own chapters.
+  const own = (book.chapters || []).filter((c) => c.own);
+  book.chapters = chapters.normalize([...own, ...list.filter((c) => !own.some((o) => o.page === c.page))]);
+  book.chaptersFrom = from;
+  book.chaptersChecked = true;
+  book.selected = null;
+  await db.put('books', book);
+  return book.chapters;
 }
 
 /** A picture of the page, for the "show page" view. Returns a Blob or canvas. */

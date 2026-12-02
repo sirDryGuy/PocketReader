@@ -205,3 +205,39 @@ input[type=range] { width: 100%; accent-color: var(--accent); margin: 6px 0 8px;
 .busy-box { background: var(--surface); padding: 20px 24px; border-radius: 16px; display: flex; gap: 14px; align-items: center; max-width: 80vw; box-shadow: var(--shadow); }
 .spinner { width: 24px; height: 24px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; flex: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
+
+/* Chapters */
+.chapter-label {
+  display: block; margin: 0 auto 10px; max-width: 680px; width: 100%;
+  background: none; border: 0; padding: 4px 0; text-align: left;
+  color: var(--accent); font-size: 14px; font-weight: 600; cursor: pointer;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ch-note { margin: 0 0 10px; }
+.ch-list { list-style: none; margin: 0; padding: 0; }
+.ch-row {
+  display: flex; align-items: center; gap: 4px;
+  border-bottom: 1px solid var(--line); min-height: 60px;
+}
+.ch-check {
+  flex: none; width: 48px; height: 52px; background: none; border: 0; cursor: pointer;
+  display: grid; place-items: center;
+}
+.ch-check span {
+  width: 24px; height: 24px; border-radius: 50%; border: 2px solid var(--muted);
+  display: grid; place-items: center; font-size: 14px; color: #fff; font-weight: 700;
+}
+.ch-check[aria-checked="true"] span { background: var(--accent); border-color: var(--accent); }
+.ch-main { flex: 1; min-width: 0; background: none; border: 0; text-align: left; padding: 10px 0; cursor: pointer; }
+.ch-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.ch-sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+.ch-now { color: var(--accent); font-weight: 600; }
+.ch-row .icon-btn { font-size: 20px; color: var(--muted); }
+.ch-row.off .ch-title { color: var(--muted); font-weight: 500; }
+.ch-foot { display: flex; gap: 8px; align-items: center; padding-top: 10px; }
+.primary-btn {
+  flex: 1; height: 44px; border: 0; border-radius: 22px; cursor: pointer;
+  background: var(--accent); color: #fff; font-weight: 600; font-size: 16px;
+}
+.primary-btn:disabled { opacity: .45; }
+#ch-empty .pill { margin: 8px auto 14px; }

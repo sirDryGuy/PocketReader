@@ -30,6 +30,7 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 - **Listening with the screen locked:** a natural neural voice (Piper) runs on the phone. It turns the book into real audio a few pages ahead of you, and that audio plays through the normal media player. So it keeps going with the screen locked, and you get lock-screen and headphone controls (play/pause, skip 15 s).
   - The first time you press play, the voice downloads once (about 60 MB).
   - The status line shows how much audio is ready ahead. **⋯ › Get ready to listen** makes 15 minutes to 2 hours of audio in advance. Do this before a walk or a drive, so you can lock the phone right away.
+- **Chapters:** found from the PDF's bookmarks, or from headings like "Chapter 3", "Part II" or "Prologue" at the top of pages (contents pages are ignored). Open **⋯ › Chapters…** or tap the chapter name above the text, then tick the chapters you want and tap **Read**. Reading skips the chapters you didn't pick. You can add, rename or remove chapters yourself (handy for scans), and the sleep timer can stop at the end of a chapter.
 - **Reading:** the sentence being read is highlighted, and you can tap any sentence to jump there. Speed runs from 0.75× to 3×. There's a sleep timer, a "stop after page" option, and an estimate of the time left. Each book remembers its place.
 - **Voices:** pick from about ten English voices (US and UK) under **⋯ › Voice**. The **iPhone voice** option uses Apple's built-in voices with no download, but iOS stops it when the screen locks.
 
@@ -45,6 +46,7 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 | --- | --- |
 | `web/js/player.js` | Reading engine: makes audio ahead, plays it with lock-screen controls, sleep timer, speed, position saving |
 | `web/js/tts-worker.js` | Piper neural voice (ONNX Runtime + espeak-ng phonemizer) running in a background worker |
+| `web/js/chapters.js` | Finding chapters (bookmarks or headings) and which pages belong to the chosen chapters |
 | `web/js/text.js` | Reading order for two-column pages, drops page numbers and headers, paragraphs, sentence splitting |
 | `web/js/pdfdoc.js` | PDF text and page rendering (pdf.js) |
 | `web/js/ocr.js` | Text recognition (Tesseract) |

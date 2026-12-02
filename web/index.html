@@ -48,6 +48,7 @@
     <button class="icon-btn" id="reader-menu-btn" aria-label="Menu">⋯</button>
   </header>
   <main class="scroll" id="page-scroll">
+    <button id="chapter-label" class="chapter-label" hidden></button>
     <div id="page-text" class="page-text"></div>
     <div id="page-image-wrap" class="page-image" hidden></div>
   </main>
@@ -65,6 +66,29 @@
       <button id="next-btn" class="round" aria-label="Ahead one sentence">⏭</button>
       <button id="sleep-btn" class="pill" aria-label="Sleep timer">☾</button>
     </div>
+  </footer>
+</section>
+
+<!-- Chapters -->
+<section id="chapters" class="screen" hidden>
+  <header class="bar">
+    <button class="icon-btn" id="ch-back" aria-label="Back to book">‹</button>
+    <h2 class="title">Chapters</h2>
+    <button class="icon-btn" id="ch-menu" aria-label="Chapter options">⋯</button>
+  </header>
+  <main class="scroll">
+    <p id="ch-note" class="muted small ch-note"></p>
+    <ul id="ch-list" class="ch-list"></ul>
+    <div id="ch-empty" class="center" hidden>
+      <p class="muted">No chapters found in this book.</p>
+      <button class="pill" id="ch-find">Look for chapters</button>
+      <p class="muted small">You can also add your own: open a page, then ⋯ › Add a chapter here.</p>
+    </div>
+  </main>
+  <footer class="controls ch-foot">
+    <button class="pill" id="ch-all">All</button>
+    <button class="pill" id="ch-none">None</button>
+    <button class="primary-btn" id="ch-play">Read selected</button>
   </footer>
 </section>
 

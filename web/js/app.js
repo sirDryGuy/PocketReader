@@ -4,6 +4,7 @@ import { Reader } from './player.js';
 import { BUILT_IN_VOICES, SYSTEM_VOICE, voiceById, downloadedVoiceIds, removeVoice } from './voices.js';
 import { fileToCanvas, detectCorners, straighten, cleanUp, canvasToBlob } from './imaging.js';
 import { recognize } from './ocr.js';
+import { ranges, chapterAt } from './chapters.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {
@@ -270,6 +271,9 @@ function renderReader(forcePage) {
   $('#page-text').hidden = showingImage;
   $('#page-image-wrap').hidden = !showingImage;
   $('#page-label').textContent = `Page ${reader.page + 1} of ${b.pageCount}`;
+  const ci = chapterAt(b, reader.page);
+  $('#chapter-label').hidden = ci < 0;
+  if (ci >= 0) $('#chapter-label').textContent = `${b.chapters[ci].title}  ›`;
   const slider = $('#page-slider');
   slider.max = b.pageCount;
   if (!sliding) slider.value = reader.page + 1;
@@ -279,9 +283,9 @@ function renderReader(forcePage) {
   $('#play-btn').setAttribute('aria-label', reader.playing ? 'Pause' : 'Play');
   $('#play-btn').classList.toggle('busy', reader.playing && reader.waiting);
   $('#speed-btn').textContent = speedLabel(reader.rate);
-  const sleepOn = reader.sleepEnd || reader.sleepAtPageEnd;
+  const sleepOn = reader.sleepEnd || reader.sleepAtPageEnd || reader.sleepAtChapterEnd;
   $('#sleep-btn').classList.toggle('on', !!sleepOn);
-  $('#sleep-btn').textContent = reader.sleepEnd ? `☾ ${Math.ceil((reader.sleepEnd - Date.now()) / 60000)}m` : reader.sleepAtPageEnd ? '☾ page' : '☾';
+  $('#sleep-btn').textContent = reader.sleepEnd ? `☾ ${Math.ceil((reader.sleepEnd - Date.now()) / 60000)}m` : reader.sleepAtPageEnd ? '☾ page' : reader.sleepAtChapterEnd ? '☾ ch.' : '☾';
   renderStatus();
 }
 
@@ -331,9 +335,10 @@ $('#sleep-btn').addEventListener('click', async () => {
   const v = await sheet({
     title: 'Sleep timer',
     items: [
-      { label: 'Off', value: 'off', check: !reader.sleepEnd && !reader.sleepAtPageEnd },
+      { label: 'Off', value: 'off', check: !reader.sleepEnd && !reader.sleepAtPageEnd && !reader.sleepAtChapterEnd },
       ...[5, 10, 15, 30, 45, 60, 90].map((m) => ({ label: `${m} minutes`, value: m })),
       { label: 'At the end of this page', value: 'page', check: reader.sleepAtPageEnd },
+      reader.book.chapters?.length ? { label: 'At the end of this chapter', value: 'chapter', check: reader.sleepAtChapterEnd } : null,
     ],
   });
   if (v === 'off') reader.setSleep(null);
@@ -346,6 +351,8 @@ $('#reader-menu-btn').addEventListener('click', async () => {
   const v = await sheet({
     title: b.title,
     items: [
+      { label: 'Chapters…', sub: b.selected ? `Reading ${b.selected.length} of ${b.chapters.length} chapters` : 'Pick which chapters to read', value: 'chapters' },
+      { label: 'Add a chapter here', sub: `Starts a chapter at page ${reader.page + 1}`, value: 'addch' },
       neural ? { label: 'Get ready to listen…', sub: 'Make audio ahead so it plays with the screen locked', value: 'prepare' } : null,
       { label: 'Voice…', sub: neural ? voiceById(reader.voiceId)?.label : 'iPhone voice', value: 'voice' },
       { label: 'Go to page…', value: 'goto' },
@@ -355,7 +362,9 @@ $('#reader-menu-btn').addEventListener('click', async () => {
       { label: 'Smaller text', value: 'smaller' },
     ].filter(Boolean),
   });
-  if (v === 'prepare') prepareMenu();
+  if (v === 'chapters') openChapters();
+  else if (v === 'addch') addChapterHere();
+  else if (v === 'prepare') prepareMenu();
   else if (v === 'voice') voiceMenu();
   else if (v === 'goto') {
     const n = await sheet({ title: `Go to page (1–${b.pageCount})`, input: 'Page number', inputType: 'number', okLabel: 'Go' });
@@ -427,6 +436,172 @@ async function voiceMenu() {
   }
   if (v !== reader.voiceId) reader.setVoice(v);
 }
+
+// ---------------- Chapters ----------------
+
+let finding = null; // {stop: bool} while chapters are being looked for
+
+function openChapters() {
+  show('chapters');
+  renderChapters();
+  const b = reader.book;
+  if (!b.chapters?.length && !b.chaptersChecked) findChapters();
+}
+
+function closeChapters() {
+  if (finding) finding.stop = true;
+  show('reader');
+  renderReader(true);
+}
+$('#ch-back').addEventListener('click', closeChapters);
+
+async function findChapters() {
+  const b = reader.book;
+  const job = { stop: false };
+  finding = job;
+  $('#ch-empty').hidden = true;
+  $('#ch-note').textContent = 'Looking for chapters…';
+  try {
+    const found = await books.findChapters(b,
+      (done, total) => { if (!job.stop) $('#ch-note').textContent = `Looking for chapters… page ${done} of ${total}`; },
+      () => job.stop || reader.book !== b);
+    if (found == null) return;
+  } catch (err) {
+    $('#ch-note').textContent = 'Couldn’t look through this book: ' + err.message;
+  } finally {
+    if (finding === job) finding = null;
+  }
+  if (reader.book === b) { reader.metaLabel = null; reader.updateMetadata(); renderChapters(); }
+}
+$('#ch-find').addEventListener('click', findChapters);
+
+function chapterMinutes(r) {
+  const known = [...reader.contents.values()].filter((x) => x.sentences.length);
+  const avg = known.length ? known.reduce((s, x) => s + x.text.length, 0) / known.length : 1800;
+  return ((r.end - r.page + 1) * avg) / reader.charsPerSecond / reader.rate;
+}
+
+function renderChapters() {
+  const b = reader.book;
+  const list = $('#ch-list');
+  list.replaceChildren();
+  const rs = ranges(b);
+  const sel = b.selected;
+  const now = chapterAt(b, reader.page);
+  if (!finding) {
+    $('#ch-note').textContent = !rs.length ? '' :
+      (b.chaptersFrom === 'bookmarks' ? 'From the PDF’s bookmarks. ' : b.chaptersFrom === 'headings' ? 'Found from headings in the text. ' : '') +
+      'Tick the chapters you want; reading skips the rest. Tap a name to go there.';
+  }
+  $('#ch-empty').hidden = !!rs.length || !!finding;
+  for (const r of rs) {
+    const on = !sel || sel.includes(r.index);
+    const check = el('button', { class: 'ch-check', role: 'checkbox', 'aria-checked': String(on), 'aria-label': `Read ${r.title}` }, el('span', {}, on ? '✓' : ''));
+    check.addEventListener('click', () => toggleChapter(r.index));
+    const pages = r.end > r.page ? `Pages ${r.page + 1}–${r.end + 1}` : `Page ${r.page + 1}`;
+    const main = el('button', { class: 'ch-main' },
+      el('div', { class: 'ch-title' }, r.title),
+      el('div', { class: 'ch-sub' }, r.index === now ? el('span', { class: 'ch-now' }, 'Now reading · ') : null,
+        `${pages} · about ${fmtTime(chapterMinutes(r))}`));
+    main.addEventListener('click', () => { closeChapters(); reader.goTo(r.page, 0); });
+    const more = el('button', { class: 'icon-btn', 'aria-label': 'Chapter options' }, '⋯');
+    more.addEventListener('click', () => chapterMenu(r.index));
+    list.append(el('li', { class: 'ch-row' + (on ? '' : ' off') }, check, main, more));
+  }
+  const count = sel ? sel.length : rs.length;
+  $('#ch-play').disabled = !count;
+  $('#ch-play').textContent = !rs.length ? 'Read' : sel ? `Read ${count} chapter${count === 1 ? '' : 's'}` : 'Read all chapters';
+  $('#ch-all').hidden = $('#ch-none').hidden = !rs.length;
+}
+
+function setSelection(selected) {
+  const b = reader.book;
+  b.selected = selected && selected.length === b.chapters.length ? null : selected;
+  reader.savePosition();
+  reader.pump();
+  renderChapters();
+}
+
+function toggleChapter(i) {
+  const b = reader.book;
+  const cur = b.selected ? [...b.selected] : b.chapters.map((_, k) => k);
+  const at = cur.indexOf(i);
+  if (at >= 0) cur.splice(at, 1); else cur.push(i);
+  setSelection(cur.sort((x, y) => x - y));
+}
+$('#ch-all').addEventListener('click', () => setSelection(null));
+$('#ch-none').addEventListener('click', () => setSelection([]));
+
+$('#ch-play').addEventListener('click', async () => {
+  const b = reader.book;
+  if (reader.mode() === 'neural') reader.unlockAudio(); // must happen during the tap
+  const rs = ranges(b).filter((r) => !b.selected || b.selected.includes(r.index));
+  const cur = chapterAt(b, reader.page);
+  const inside = !rs.length || rs.some((r) => r.index === cur);
+  closeChapters();
+  if (!inside) await reader.goTo(rs[0].page, 0);
+  if (!reader.playing) reader.play();
+});
+
+async function chapterMenu(i) {
+  const b = reader.book;
+  const c = b.chapters[i];
+  const v = await sheet({
+    title: c.title,
+    items: [
+      { label: 'Read only this chapter', value: 'only' },
+      { label: 'Rename', value: 'rename' },
+      { label: 'Remove this chapter mark', sub: 'Its pages join the chapter before', value: 'delete', danger: true },
+    ],
+  });
+  if (v === 'only') { setSelection([i]); $('#ch-play').click(); }
+  else if (v === 'rename') {
+    const name = await sheet({ title: 'Rename chapter', input: 'Name', inputValue: c.title, okLabel: 'Save' });
+    if (name && name.trim()) { c.title = name.trim(); reader.savePosition(); reader.metaLabel = null; reader.updateMetadata(); renderChapters(); }
+  } else if (v === 'delete') {
+    b.chapters.splice(i, 1);
+    if (b.selected) b.selected = b.selected.filter((k) => k !== i).map((k) => (k > i ? k - 1 : k));
+    if (b.chapters.length === 1 && !b.chapters[0].own) b.chapters = [];
+    setSelection(b.selected);
+  }
+}
+
+$('#ch-menu').addEventListener('click', async () => {
+  const b = reader.book;
+  const v = await sheet({
+    title: 'Chapters',
+    items: [
+      { label: `Add a chapter at page ${reader.page + 1}`, value: 'add' },
+      { label: 'Look for chapters again', sub: 'Replaces the found chapters; keeps ones you added', value: 'find' },
+      b.chapters?.length ? { label: 'Remove all chapters', value: 'clear', danger: true } : null,
+    ].filter(Boolean),
+  });
+  if (v === 'add') addChapterHere(true);
+  else if (v === 'find') findChapters();
+  else if (v === 'clear') { b.chapters = []; b.selected = null; b.chaptersChecked = true; setSelection(null); }
+});
+
+async function addChapterHere(fromList) {
+  const b = reader.book;
+  const page = reader.page;
+  const n = (b.chapters || []).filter((c) => c.title !== 'Beginning').length + 1;
+  const name = await sheet({ title: `New chapter at page ${page + 1}`, input: 'Name', inputValue: `Chapter ${n}`, okLabel: 'Add' });
+  if (!name || !name.trim()) return;
+  const list = (b.chapters || []).filter((c) => c.page !== page);
+  const wasAll = !b.selected;
+  list.push({ title: name.trim(), page, own: true });
+  list.sort((x, y) => x.page - y.page);
+  if (list[0].page > 0) list.unshift({ title: 'Beginning', page: 0 });
+  b.chapters = list;
+  b.chaptersChecked = true;
+  if (!wasAll) b.selected = null; // chapter numbers moved; start from "read all"
+  reader.savePosition();
+  reader.metaLabel = null;
+  reader.updateMetadata();
+  if (fromList) renderChapters(); else renderReader(false);
+}
+
+$('#chapter-label').addEventListener('click', openChapters);
 
 // ---------------- Scanner ----------------
 

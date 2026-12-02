@@ -11,6 +11,7 @@ import * as db from './db.js';
 import { pageText } from './books.js';
 import { pageContent, sentenceText, speakable } from './text.js';
 import { voiceById, SYSTEM_VOICE, DEFAULT_VOICE } from './voices.js';
+import { chapterAt, pageAllowed } from './chapters.js';
 
 const SENTENCE_GAP = 0.12;   // seconds of silence after a sentence
 const PARAGRAPH_GAP = 0.45;  // …after a paragraph
@@ -161,6 +162,7 @@ export class Reader extends EventTarget {
     this.contents.clear();
     this.dropSegments();
     this.sleepAtPageEnd = false;
+    this.sleepAtChapterEnd = false;
     book.opened = Date.now();
     db.put('books', book);
     this.pruneAudio();
@@ -266,6 +268,7 @@ export class Reader extends EventTarget {
 
   setSleep(minutes) {
     this.sleepAtPageEnd = minutes === 'page';
+    this.sleepAtChapterEnd = minutes === 'chapter';
     this.sleepEnd = typeof minutes === 'number' ? Date.now() + minutes * 60000 : null;
     this.emit();
   }
@@ -401,6 +404,7 @@ export class Reader extends EventTarget {
   stopsBefore(page, nextPage) {
     if (nextPage === page) return false;
     if (this.sleepAtPageEnd) return true;
+    if (this.sleepAtChapterEnd && chapterAt(this.book, page) !== chapterAt(this.book, nextPage)) return true;
     const stop = this.book.stopAfterPage;
     return stop != null && page + 1 >= stop;
   }
@@ -408,12 +412,13 @@ export class Reader extends EventTarget {
   finishedOrStopped(page, next) {
     this.pause();
     this.sleepAtPageEnd = false;
+    this.sleepAtChapterEnd = false;
     if (next) { this.page = next.page; this.sentence = 0; this.savePosition(); }
     if (this.book.stopAfterPage != null && page + 1 >= this.book.stopAfterPage) {
       this.book.stopAfterPage = null;
       this.savePosition();
     }
-    if (!next) this.setStatus('The end of the book.');
+    if (!next) this.setStatus(this.book.selected ? 'Finished the chapters you picked.' : 'The end of the book.');
     this.emit('page');
     this.emit();
   }
@@ -423,6 +428,7 @@ export class Reader extends EventTarget {
     let c = await this.content(page);
     if (s + 1 < c.sentences.length) return { page, sentence: s + 1 };
     for (let p = page + 1; p < this.book.pageCount; p++) {
+      if (!pageAllowed(this.book, p)) continue; // a chapter the listener didn't pick
       c = await this.content(p);
       if (c.sentences.length) return { page: p, sentence: 0 };
     }
@@ -722,12 +728,17 @@ export class Reader extends EventTarget {
   updateMetadata() {
     const ms = navigator.mediaSession;
     if (!ms || !this.book || typeof MediaMetadata === 'undefined') return;
+    const ci = chapterAt(this.book, this.page);
+    const chapter = ci >= 0 ? this.book.chapters[ci].title : null;
     const label = `Page ${this.page + 1} of ${this.book.pageCount}`;
-    if (this.metaLabel === label + this.book.title) return;
-    this.metaLabel = label + this.book.title;
+    const key = label + this.book.title + chapter;
+    if (this.metaLabel === key) return;
+    this.metaLabel = key;
     try {
       ms.metadata = new MediaMetadata({
-        title: this.book.title, artist: label, album: 'Pocket Reader',
+        title: chapter || this.book.title,
+        artist: chapter ? `${this.book.title} · ${label}` : label,
+        album: 'Pocket Reader',
         artwork: [{ src: ICON, sizes: '512x512', type: 'image/png' }],
       });
     } catch {}
@@ -759,7 +770,9 @@ export class Reader extends EventTarget {
     const known = [...this.contents.values()].filter((x) => x.sentences.length);
     const avg = known.length ? known.reduce((s, x) => s + x.text.length, 0) / known.length : 1800;
     const end = this.stopPage() ?? this.book.pageCount;
-    chars += Math.max(0, end - this.page - 1) * avg;
+    let pages = 0;
+    for (let p = this.page + 1; p < end; p++) if (pageAllowed(this.book, p)) pages++;
+    chars += pages * avg;
     return chars / this.charsPerSecond / this.rate;
   }
 }
