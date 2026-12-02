@@ -1,0 +1,765 @@
+// The reading engine.
+//
+// Natural voices are turned into real audio files (WAV) on the phone, a few pages ahead of the
+// listener, and played through one <audio> element. Because it's ordinary media playback, iOS keeps
+// it going with the screen locked and shows lock-screen / headphone controls, like music.
+//
+// The "iPhone voice" option uses the browser's built-in speech instead: no download, but iOS stops it
+// when the screen locks.
+
+import * as db from './db.js';
+import { pageText } from './books.js';
+import { pageContent, sentenceText, speakable } from './text.js';
+import { voiceById, SYSTEM_VOICE, DEFAULT_VOICE } from './voices.js';
+
+const SENTENCE_GAP = 0.12;   // seconds of silence after a sentence
+const PARAGRAPH_GAP = 0.45;  // …after a paragraph
+const PAGE_GAP = 0.6;        // …after a page
+const AHEAD_PLAYING = 20 * 60; // keep this many seconds of audio ready while playing
+const URGENT = 12;           // below this many seconds ready, render small pieces to start sooner
+const ICON = new URL('../icons/icon-512.png', import.meta.url).href;
+
+function settings() {
+  try { return JSON.parse(localStorage.getItem('pr-settings') || '{}'); } catch { return {}; }
+}
+function saveSettings(patch) {
+  try { localStorage.setItem('pr-settings', JSON.stringify({ ...settings(), ...patch })); } catch {}
+}
+
+function encodeWAV(chunks, total, sampleRate) {
+  const buf = new ArrayBuffer(44 + total * 2);
+  const v = new DataView(buf);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + total * 2, true); str(8, 'WAVE');
+  str(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, total * 2, true);
+  let o = 44;
+  for (const c of chunks) {
+    if (typeof c === 'number') { o += c * 2; continue; } // silence (already zero)
+    for (let i = 0; i < c.length; i++, o += 2) {
+      const s = Math.max(-1, Math.min(1, c[i]));
+      v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    }
+  }
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+function silentWavURL() {
+  const blob = encodeWAV([2205], 2205, 22050);
+  return URL.createObjectURL(blob);
+}
+
+class TTSWorker {
+  constructor() {
+    this.w = new Worker(new URL('./tts-worker.js', import.meta.url), { type: 'module' });
+    this.pending = new Map();
+    this.seq = 0;
+    this.onProgress = null;
+    this.loadWaiter = null;
+    this.w.onmessage = (e) => {
+      const m = e.data;
+      if (m.type === 'progress') this.onProgress?.(m.loaded, m.total);
+      else if (m.type === 'ready') { this.loadWaiter?.resolve(); this.loadWaiter = null; }
+      else if (m.type === 'audio') { this.pending.get(m.id)?.resolve(m); this.pending.delete(m.id); }
+      else if (m.type === 'error') {
+        const err = new Error(m.message);
+        if (m.id != null && this.pending.has(m.id)) { this.pending.get(m.id).reject(err); this.pending.delete(m.id); }
+        else if (this.loadWaiter) { this.loadWaiter.reject(err); this.loadWaiter = null; }
+      }
+    };
+    this.w.onerror = (e) => {
+      const err = new Error(e.message || 'Voice engine crashed');
+      this.loadWaiter?.reject(err); this.loadWaiter = null;
+      for (const p of this.pending.values()) p.reject(err);
+      this.pending.clear();
+    };
+  }
+  load(voice) {
+    return new Promise((resolve, reject) => {
+      this.loadWaiter = { resolve, reject };
+      this.w.postMessage({ type: 'load', voice });
+    });
+  }
+  speak(text) {
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.w.postMessage({ type: 'speak', id, text });
+    });
+  }
+  terminate() { this.w.terminate(); }
+}
+
+export class Reader extends EventTarget {
+  constructor() {
+    super();
+    const s = settings();
+    this.rate = s.rate || 1;
+    this.voiceId = s.voice || DEFAULT_VOICE;
+    this.book = null;
+    this.page = 0;
+    this.sentence = 0;
+    this.playing = false;
+    this.waiting = false;
+    this.status = '';
+    this.sleepEnd = null;
+    this.sleepAtPageEnd = false;
+    this.contents = new Map();
+    this.segments = new Map(); // `${page}:${from}` → segment
+    this.meta = new Map();     // page → stored segment info (no audio loaded)
+    this.current = null;       // segment being played
+    this.gen = 0;              // bumps when the position jumps, cancelling stale render work
+    this.prepareTarget = 0;    // seconds, when "Get ready to listen" is running
+    this.pumping = false;
+    this.voiceReady = null;
+    this.charsPerSecond = s.cps || 14;
+
+    this.audio = document.createElement('audio');
+    this.audio.setAttribute('playsinline', '');
+    this.audio.preload = 'auto';
+    document.body.appendChild(this.audio);
+    this.unlocked = false;
+    this.audio.addEventListener('timeupdate', () => this.onTime());
+    this.audio.addEventListener('ended', () => this.onEnded());
+    this.audio.addEventListener('pause', () => {
+      // Paused by the system (e.g. a phone call or another app's audio).
+      if (this.playing && !this.switching && !this.waiting && !this.audio.ended && this.mode() === 'neural' &&
+          this.current && this.audio.getAttribute('src') === this.current.url) {
+        this.playing = false;
+        this.emit();
+      }
+    });
+    this.audio.addEventListener('play', () => {
+      if (!this.playing && this.current && this.mode() === 'neural') { this.playing = true; this.emit(); this.pump(); }
+    });
+    this.setupMediaSession();
+    setInterval(() => this.checkSleep(), 1000);
+  }
+
+  mode() { return this.voiceId === SYSTEM_VOICE ? 'system' : 'neural'; }
+
+  setPos(page, sentence) {
+    const pageChanged = page !== this.page;
+    this.page = page;
+    this.sentence = sentence;
+    if (pageChanged) { this.emit('page'); this.updateMetadata(); }
+    this.emit();
+  }
+
+  emit(type = 'change') { this.dispatchEvent(new Event(type)); }
+
+  setStatus(s) { if (s !== this.status) { this.status = s; this.emit(); } }
+
+  // ---------- Book & position ----------
+
+  async open(book) {
+    this.stop();
+    this.book = book;
+    this.page = Math.min(book.page || 0, Math.max(0, book.pageCount - 1));
+    this.sentence = book.sentence || 0;
+    this.contents.clear();
+    this.dropSegments();
+    this.sleepAtPageEnd = false;
+    book.opened = Date.now();
+    db.put('books', book);
+    this.pruneAudio();
+    this.emit();
+    await this.content(this.page);
+    if (this.sentence >= (this.contents.get(this.page)?.sentences.length || 0)) this.sentence = 0;
+    this.emit();
+    this.updateMetadata();
+  }
+
+  close() {
+    this.stop();
+    this.savePosition();
+    this.book = null;
+    this.dropSegments();
+    this.contents.clear();
+    this.prepareTarget = 0;
+  }
+
+  async content(page) {
+    if (this.contents.has(page)) return this.contents.get(page);
+    const book = this.book;
+    const text = await pageText(book, page, () => { if (page === this.page) this.setStatus('Reading the page image…'); });
+    if (book !== this.book) return pageContent('');
+    const c = pageContent(text);
+    this.contents.set(page, c);
+    if (this.contents.size > 40) {
+      for (const k of this.contents.keys()) if (Math.abs(k - this.page) > 10) this.contents.delete(k);
+    }
+    if (page === this.page && this.status === 'Reading the page image…') this.setStatus('');
+    return c;
+  }
+
+  savePosition() {
+    if (!this.book) return;
+    this.book.page = this.page;
+    this.book.sentence = this.sentence;
+    db.put('books', this.book).catch(() => {});
+  }
+
+  async goTo(page, sentence = 0) {
+    if (!this.book) return;
+    page = Math.max(0, Math.min(this.book.pageCount - 1, page));
+    const wasPlaying = this.playing;
+    this.gen++;
+    this.page = page;
+    this.sentence = sentence;
+    this.emit('page');
+    this.emit();
+    this.savePosition();
+    this.updateMetadata();
+    const c = await this.content(page);
+    if (this.page !== page) return;
+    if (this.sentence >= c.sentences.length) this.sentence = Math.max(0, c.sentences.length - 1);
+    this.emit();
+    if (wasPlaying) this.startAt(this.page, this.sentence);
+  }
+
+  async jumpSentence(delta) {
+    if (!this.book) return;
+    let page = this.page, s = this.sentence + delta;
+    let c = await this.content(page);
+    while (s < 0 && page > 0) { page--; c = await this.content(page); s = c.sentences.length + s; }
+    while (s >= c.sentences.length && page < this.book.pageCount - 1) { s -= c.sentences.length; page++; c = await this.content(page); }
+    s = Math.max(0, Math.min(s, c.sentences.length - 1));
+    if (page !== this.page) return this.goTo(page, s);
+    this.gen++;
+    this.sentence = s;
+    this.emit();
+    this.savePosition();
+    if (this.playing) this.startAt(page, s);
+  }
+
+  tapSentence(i) {
+    if (this.playing) { this.gen++; this.sentence = i; this.emit(); this.startAt(this.page, i); }
+    else { this.sentence = i; this.emit(); this.savePosition(); }
+  }
+
+  // ---------- Controls ----------
+
+  setRate(r) {
+    this.rate = r;
+    saveSettings({ rate: r });
+    this.audio.defaultPlaybackRate = r;
+    this.audio.playbackRate = r;
+    if (this.mode() === 'system' && this.playing) this.startAt(this.page, this.sentence);
+    this.updatePositionState();
+    this.emit();
+  }
+
+  async setVoice(id) {
+    const wasPlaying = this.playing;
+    this.stop();
+    this.voiceId = id;
+    saveSettings({ voice: id });
+    this.voiceReady = null;
+    this.tts?.terminate();
+    this.tts = null;
+    this.dropSegments();
+    this.emit();
+    if (wasPlaying) this.play();
+  }
+
+  setSleep(minutes) {
+    this.sleepAtPageEnd = minutes === 'page';
+    this.sleepEnd = typeof minutes === 'number' ? Date.now() + minutes * 60000 : null;
+    this.emit();
+  }
+
+  checkSleep() {
+    if (this.sleepEnd && Date.now() >= this.sleepEnd) {
+      this.sleepEnd = null;
+      if (this.playing) this.pause();
+      this.emit();
+    } else if (this.sleepEnd) this.emit('tick');
+  }
+
+  /** Must be called from a tap: it unlocks audio on iOS. */
+  play() {
+    if (!this.book) return;
+    if (this.mode() === 'neural') this.unlockAudio();
+    if (!/Downloading|Loading/.test(this.status)) this.status = '';
+    this.playing = true;
+    this.emit();
+    this.startAt(this.page, this.sentence);
+  }
+
+  pause() {
+    this.playing = false;
+    this.waiting = false;
+    this.switching = false;
+    this.audio.pause();
+    if (window.speechSynthesis) speechSynthesis.cancel();
+    this.savePosition();
+    if (!this.prepareTarget) this.setStatus('');
+    this.updatePositionState();
+    this.emit();
+  }
+
+  toggle() { this.playing ? this.pause() : this.play(); }
+
+  stop() {
+    if (this.playing) this.pause();
+    this.gen++;
+  }
+
+  unlockAudio() {
+    try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
+    if (this.unlocked) return;
+    this.unlocked = true;
+    this.audio.src = silentWavURL();
+    this.audio.play().catch(() => {});
+  }
+
+  // ---------- Playback ----------
+
+  async startAt(page, sentence) {
+    const gen = ++this.gen;
+    if (this.mode() === 'system') return this.speakSystem(gen);
+    const c = await this.content(page);
+    if (!c.sentences.length || sentence >= c.sentences.length) {
+      const next = await this.nextPos(page, Math.max(-1, c.sentences.length - 1));
+      if (gen !== this.gen || !this.playing) return;
+      if (!next) return this.finishedOrStopped(page, null);
+      this.setPos(next.page, next.sentence);
+      return this.startAt(next.page, next.sentence);
+    }
+    const seg = await this.findSegment(page, sentence);
+    if (gen !== this.gen || !this.playing) return;
+    if (seg) {
+      this.waiting = false;
+      this.playSegment(seg, sentence);
+    } else {
+      this.waiting = true;
+      this.audio.pause();
+      this.emit();
+    }
+    this.pump();
+  }
+
+  playSegment(seg, sentence) {
+    this.current = seg;
+    this.setPos(seg.page, sentence);
+    const t = seg.starts[sentence - seg.from] ?? 0;
+    this.switching = true;
+    const seek = () => { try { if (Math.abs(this.audio.currentTime - t) > 0.05) this.audio.currentTime = t; } catch {} };
+    if (this.audio.getAttribute('src') !== seg.url) {
+      this.audio.src = seg.url;
+      // Safari ignores seeking before the file's length is known.
+      if (t > 0) this.audio.addEventListener('loadedmetadata', seek, { once: true });
+    } else seek();
+    this.audio.defaultPlaybackRate = this.rate;
+    this.audio.playbackRate = this.rate;
+    const p = this.audio.play();
+    if (p) p.then(() => { this.switching = false; this.audio.playbackRate = this.rate; })
+      .catch((err) => {
+        this.switching = false;
+        if (err && err.name === 'NotAllowedError') { this.playing = false; this.setStatus('Tap play to continue.'); }
+      });
+    else this.switching = false;
+    this.updateMetadata();
+    this.updatePositionState();
+    this.preloadAfter(seg);
+    this.emit();
+  }
+
+  onTime() {
+    const seg = this.current;
+    if (!seg || !this.playing || this.mode() !== 'neural') return;
+    const t = this.audio.currentTime;
+    let i = 0;
+    while (i + 1 < seg.starts.length && seg.starts[i + 1] <= t + 0.03) i++;
+    const s = seg.from + i;
+    if (s !== this.sentence || seg.page !== this.page) {
+      this.setPos(seg.page, s);
+      this.updatePositionState();
+      if (Date.now() - (this.lastSave || 0) > 4000) { this.lastSave = Date.now(); this.savePosition(); }
+    }
+  }
+
+  async onEnded() {
+    const seg = this.current;
+    if (!seg || !this.playing || this.mode() !== 'neural') return;
+    const next = await this.nextPos(seg.page, seg.to);
+    if (!next || this.stopsBefore(seg.page, next.page)) {
+      this.finishedOrStopped(seg.page, next);
+      return;
+    }
+    const nextSeg = this.segments.get(`${next.page}:${next.sentence}`) || (await this.findSegment(next.page, next.sentence));
+    if (!this.playing) return;
+    this.setPos(next.page, next.sentence);
+    if (nextSeg) this.playSegment(nextSeg, next.sentence);
+    else { this.waiting = true; this.current = null; this.emit(); }
+    this.savePosition();
+    this.pump();
+  }
+
+  stopsBefore(page, nextPage) {
+    if (nextPage === page) return false;
+    if (this.sleepAtPageEnd) return true;
+    const stop = this.book.stopAfterPage;
+    return stop != null && page + 1 >= stop;
+  }
+
+  finishedOrStopped(page, next) {
+    this.pause();
+    this.sleepAtPageEnd = false;
+    if (next) { this.page = next.page; this.sentence = 0; this.savePosition(); }
+    if (this.book.stopAfterPage != null && page + 1 >= this.book.stopAfterPage) {
+      this.book.stopAfterPage = null;
+      this.savePosition();
+    }
+    if (!next) this.setStatus('The end of the book.');
+    this.emit('page');
+    this.emit();
+  }
+
+  /** Position just after sentence `s` of `page`, skipping empty pages. null at the end of the book. */
+  async nextPos(page, s) {
+    let c = await this.content(page);
+    if (s + 1 < c.sentences.length) return { page, sentence: s + 1 };
+    for (let p = page + 1; p < this.book.pageCount; p++) {
+      c = await this.content(p);
+      if (c.sentences.length) return { page: p, sentence: 0 };
+    }
+    return null;
+  }
+
+  // ---------- Audio segments ----------
+
+  dropSegments() {
+    for (const seg of this.segments.values()) if (seg.url) URL.revokeObjectURL(seg.url);
+    this.segments.clear();
+    this.meta = new Map();
+    this.current = null;
+  }
+
+  audioKey(page) { return `${this.voiceId}:${this.book.id}:${page}`; }
+
+  /** A ready segment that contains (page, sentence), from memory or storage. */
+  async findSegment(page, sentence, playable = true) {
+    for (const seg of this.segments.values()) {
+      if (seg.page === page && seg.from <= sentence && sentence <= seg.to) return seg;
+    }
+    if (!playable) {
+      const meta = this.meta.get(page);
+      if (meta) return meta.to >= sentence ? meta : null;
+    }
+    const rec = await db.get('audio', this.audioKey(page)).catch(() => null);
+    if (rec && !playable) {
+      const meta = { page, from: 0, to: rec.to, starts: rec.starts, duration: rec.duration, full: true };
+      this.meta.set(page, meta);
+      return rec.to >= sentence ? meta : null;
+    }
+    if (rec && rec.to >= sentence) {
+      const seg = { page, from: 0, to: rec.to, starts: rec.starts, duration: rec.duration, url: URL.createObjectURL(rec.blob), full: true };
+      this.segments.set(`${page}:0`, seg);
+      return seg;
+    }
+    return null;
+  }
+
+  /** Loads the next couple of segments into memory so they can start instantly, even when locked. */
+  async preloadAfter(seg) {
+    let pos = await this.nextPos(seg.page, seg.to);
+    for (let n = 0; n < 2 && pos; n++) {
+      const s = await this.findSegment(pos.page, pos.sentence);
+      if (!s) break;
+      pos = await this.nextPos(s.page, s.to);
+    }
+    // Free segments well behind the listener.
+    for (const [k, s] of this.segments) {
+      if (s !== this.current && (s.page < this.page - 1 || s.page > this.page + 8)) {
+        URL.revokeObjectURL(s.url);
+        this.segments.delete(k);
+      }
+    }
+  }
+
+  async ensureVoice() {
+    if (this.voiceReady) return this.voiceReady;
+    const voice = voiceById(this.voiceId) || voiceById(DEFAULT_VOICE);
+    this.tts = new TTSWorker();
+    this.tts.onProgress = (loaded, total) => {
+      const pct = total ? Math.round((loaded / total) * 100) : 0;
+      this.setStatus(total ? `Downloading voice… ${pct}%` : `Downloading voice… ${(loaded / 1e6).toFixed(0)} MB`);
+    };
+    this.setStatus('Loading voice…');
+    this.voiceReady = this.tts.load(voice).then(() => { this.setStatus(''); });
+    this.voiceReady.catch(() => { this.voiceReady = null; this.tts?.terminate(); this.tts = null; });
+    return this.voiceReady;
+  }
+
+  /** Seconds of audio ready from the current position onward, and where the ready audio runs out. */
+  async readyAhead() {
+    let secs = 0;
+    let pos = { page: this.page, sentence: this.sentence };
+    const c0 = await this.content(pos.page);
+    if (pos.sentence >= c0.sentences.length) pos = await this.nextPos(pos.page, Math.max(-1, c0.sentences.length - 1));
+    let first = true;
+    for (let guard = 0; guard < 400 && pos; guard++) {
+      const seg = await this.findSegment(pos.page, pos.sentence, false);
+      if (!seg) return { secs, gap: pos };
+      const startT = first && this.current === seg ? this.audio.currentTime : seg.starts[pos.sentence - seg.from] || 0;
+      secs += (seg.duration - startT) / this.rate;
+      first = false;
+      if (this.stopPage() != null && seg.page + 1 >= this.stopPage()) return { secs, gap: null };
+      pos = await this.nextPos(seg.page, seg.to);
+    }
+    return { secs, gap: null };
+  }
+
+  stopPage() { return this.book?.stopAfterPage ?? null; }
+
+  /** Renders audio ahead of the listener until enough is ready. One loop runs at a time. */
+  async pump() {
+    if (this.pumping || this.mode() !== 'neural') return;
+    this.pumping = true;
+    try {
+      while (this.book && (this.playing || this.prepareTarget)) {
+        const gen = this.gen;
+        const book = this.book;
+        const { secs, gap } = await this.readyAhead();
+        const target = Math.max(this.prepareTarget, this.playing ? AHEAD_PLAYING : 0);
+        this.readySecs = secs;
+        this.emit('ready');
+        if (!gap || secs >= target) {
+          if (this.prepareTarget) { this.prepareTarget = 0; this.releaseWakeLock(); this.setStatus(gap ? '' : 'Ready to the end.'); }
+          break;
+        }
+        try {
+          await this.ensureVoice();
+        } catch (err) {
+          this.setStatus('Couldn’t load the voice: ' + err.message + ' Check your connection, or pick the iPhone voice in the menu.');
+          if (this.playing) this.pause();
+          this.prepareTarget = 0;
+          break;
+        }
+        if (book !== this.book) break;
+        const urgent = secs < URGENT && this.playing;
+        await this.render(gap.page, gap.sentence, urgent, gen);
+      }
+    } catch (err) {
+      console.error(err);
+      this.setStatus('Something went wrong making audio: ' + err.message);
+    } finally {
+      this.pumping = false;
+    }
+  }
+
+  async render(page, from, urgent, gen) {
+    const c = await this.content(page);
+    const n = c.sentences.length;
+    if (!n) {
+      // Empty page: store an empty marker so it's skipped.
+      return;
+    }
+    const book = this.book;
+    const len = (i) => c.sentences[i].end - c.sentences[i].start;
+    let to = n - 1;
+    if (urgent) {
+      // Start quickly: a sentence or two first, the rest of the page next.
+      to = from;
+      let chars = len(from);
+      while (to + 1 < n && chars + len(to + 1) <= 160) { to++; chars += len(to); }
+    }
+    if (this.waiting && page === this.page) this.setStatus('Preparing audio…');
+    const chunks = [];
+    const starts = [];
+    let total = 0, rate = 22050, chars = 0;
+    for (let i = from; i <= to; i++) {
+      if (book !== this.book) return;
+      if (gen !== this.gen && (page < this.page || page > this.page + 3)) return; // listener moved away
+      // The listener is waiting for different audio: drop this job so theirs starts sooner.
+      if (this.waiting && this.playing && !(page === this.page && from <= this.sentence && this.sentence <= to)) return;
+      const text = speakable(sentenceText(c, i));
+      starts.push(total / rate);
+      let pcm = new Float32Array(0);
+      if (/[\p{L}\p{N}]/u.test(text)) {
+        const out = await this.tts.speak(text);
+        pcm = out.pcm; rate = out.sampleRate;
+        if (i === from) starts[0] = 0;
+      }
+      chars += text.length;
+      chunks.push(pcm); total += pcm.length;
+      const gap = Math.round(rate * (i === n - 1 ? PAGE_GAP : c.paragraphEnds.has(i) ? PARAGRAPH_GAP : SENTENCE_GAP));
+      chunks.push(gap); total += gap;
+    }
+    const duration = total / rate;
+    if (duration > 3 && chars > 40) {
+      this.charsPerSecond = this.charsPerSecond * 0.8 + (chars / duration) * 0.2;
+      saveSettings({ cps: this.charsPerSecond });
+    }
+    const blob = encodeWAV(chunks, total, rate);
+    if (book !== this.book) return;
+    const seg = { page, from, to, starts, duration, url: URL.createObjectURL(blob), full: from === 0 && to === n - 1 };
+    if (seg.full) {
+      db.put('audio', { blob, to, starts, duration, created: Date.now() }, this.audioKey(page)).catch(() => {});
+    }
+    this.segments.set(`${page}:${from}`, seg);
+    if (this.status === 'Preparing audio…') this.setStatus('');
+    // If the listener is waiting for exactly this audio, start it.
+    if (this.playing && this.waiting && this.page === page && from <= this.sentence && this.sentence <= to) {
+      this.waiting = false;
+      this.playSegment(seg, this.sentence);
+    }
+    this.emit('ready');
+  }
+
+  /** "Get ready to listen": render `minutes` of audio ahead, even while paused. */
+  async prepare(minutes) {
+    if (this.mode() !== 'neural') return;
+    this.prepareTarget = minutes * 60;
+    this.setStatus('Getting ready…');
+    this.requestWakeLock();
+    this.pump();
+  }
+
+  cancelPrepare() {
+    this.prepareTarget = 0;
+    this.releaseWakeLock();
+    this.setStatus('');
+  }
+
+  async requestWakeLock() {
+    try { this.wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+  }
+  releaseWakeLock() {
+    try { this.wakeLock?.release(); } catch {}
+    this.wakeLock = null;
+  }
+
+  /** Deletes stored audio for other books and for pages already listened to. */
+  async pruneAudio() {
+    try {
+      const keys = await db.keys('audio');
+      const books = await db.all('books');
+      const recent = books.sort((a, b) => (b.opened || 0) - (a.opened || 0)).slice(0, 2).map((b) => b.id);
+      for (const k of keys) {
+        const [, bookId, page] = String(k).split(':');
+        if (!recent.includes(bookId)) await db.del('audio', k);
+        else if (bookId === this.book?.id && Number(page) < this.page - 2) await db.del('audio', k);
+      }
+    } catch {}
+  }
+
+  async clearAudio() {
+    this.stop();
+    this.dropSegments();
+    const keys = await db.keys('audio');
+    for (const k of keys) await db.del('audio', k);
+    this.emit();
+  }
+
+  // ---------- iPhone (system) voice ----------
+
+  systemVoice() {
+    const all = window.speechSynthesis ? speechSynthesis.getVoices() : [];
+    const id = settings().systemVoiceURI;
+    return all.find((v) => v.voiceURI === id) || all.find((v) => v.lang === 'en-US' && /premium|enhanced/i.test(v.name)) || null;
+  }
+
+  setSystemVoice(uri) { saveSettings({ systemVoiceURI: uri }); }
+
+  async speakSystem(gen) {
+    if (!window.speechSynthesis) { this.setStatus('This browser has no built-in voice.'); this.pause(); return; }
+    speechSynthesis.cancel();
+    const c = await this.content(this.page);
+    if (gen !== this.gen || !this.playing) return;
+    if (this.sentence >= c.sentences.length) {
+      const next = await this.nextPos(this.page, c.sentences.length - 1);
+      if (!next || this.stopsBefore(this.page, next.page)) return this.finishedOrStopped(this.page, next);
+      this.page = next.page; this.sentence = 0; this.emit('page'); this.emit(); this.updateMetadata();
+      return this.speakSystem(gen);
+    }
+    const u = new SpeechSynthesisUtterance(speakable(sentenceText(c, this.sentence)));
+    const v = this.systemVoice();
+    if (v) { u.voice = v; u.lang = v.lang; }
+    u.rate = Math.min(2, this.rate);
+    u.onend = () => {
+      if (gen !== this.gen || !this.playing) return;
+      this.sentence++;
+      if (this.sentence < c.sentences.length) this.emit();
+      if (Date.now() - (this.lastSave || 0) > 4000) { this.lastSave = Date.now(); this.savePosition(); }
+      this.speakSystem(gen);
+    };
+    u.onerror = (e) => { if (gen === this.gen && e.error !== 'interrupted' && e.error !== 'canceled') this.pause(); };
+    speechSynthesis.speak(u);
+    this.emit();
+  }
+
+  // ---------- Lock screen ----------
+
+  setupMediaSession() {
+    const ms = navigator.mediaSession;
+    if (!ms) return;
+    const set = (a, f) => { try { ms.setActionHandler(a, f); } catch {} };
+    set('play', () => this.play());
+    set('pause', () => this.pause());
+    set('seekbackward', (d) => this.skip(-(d?.seekOffset || 15)));
+    set('seekforward', (d) => this.skip(d?.seekOffset || 15));
+    set('seekto', (d) => {
+      if (this.current && d?.seekTime != null) { this.audio.currentTime = d.seekTime; this.onTime(); this.updatePositionState(); }
+    });
+  }
+
+  async skip(seconds) {
+    if (this.mode() !== 'neural' || !this.current) return this.jumpSentence(seconds > 0 ? 2 : -2);
+    const t = this.audio.currentTime + seconds;
+    if (t >= 0 && t < this.current.duration) {
+      this.audio.currentTime = t;
+      this.onTime();
+      this.updatePositionState();
+    } else {
+      await this.jumpSentence(seconds > 0 ? 3 : -3);
+    }
+  }
+
+  updateMetadata() {
+    const ms = navigator.mediaSession;
+    if (!ms || !this.book || typeof MediaMetadata === 'undefined') return;
+    const label = `Page ${this.page + 1} of ${this.book.pageCount}`;
+    if (this.metaLabel === label + this.book.title) return;
+    this.metaLabel = label + this.book.title;
+    try {
+      ms.metadata = new MediaMetadata({
+        title: this.book.title, artist: label, album: 'Pocket Reader',
+        artwork: [{ src: ICON, sizes: '512x512', type: 'image/png' }],
+      });
+    } catch {}
+  }
+
+  updatePositionState() {
+    const ms = navigator.mediaSession;
+    if (!ms) return;
+    try { ms.playbackState = this.playing ? 'playing' : 'paused'; } catch {}
+    if (!this.current || !ms.setPositionState) return;
+    try {
+      ms.setPositionState({
+        duration: this.current.duration,
+        position: Math.min(this.current.duration, this.audio.currentTime || 0),
+        playbackRate: this.rate,
+      });
+    } catch {}
+  }
+
+  // ---------- Estimates ----------
+
+  /** Rough seconds left in the book (or to the stop page) at the current speed. */
+  secondsLeft() {
+    if (!this.book) return 0;
+    const c = this.contents.get(this.page);
+    if (!c) return 0;
+    let chars = 0;
+    for (let i = this.sentence; i < c.sentences.length; i++) chars += c.sentences[i].end - c.sentences[i].start;
+    const known = [...this.contents.values()].filter((x) => x.sentences.length);
+    const avg = known.length ? known.reduce((s, x) => s + x.text.length, 0) / known.length : 1800;
+    const end = this.stopPage() ?? this.book.pageCount;
+    chars += Math.max(0, end - this.page - 1) * avg;
+    return chars / this.charsPerSecond / this.rate;
+  }
+}

@@ -1,0 +1,50 @@
+// Offline support: the app files are cached so Pocket Reader opens without internet.
+// App code: network first (so updates arrive), falling back to the cache.
+// Big library files (vendor/): cache first, since they never change at the same address.
+const VERSION = 'v1';
+const APP = `app-${VERSION}`;
+const LIBS = 'libs-v1';
+const SHELL = [
+  './', 'index.html', 'css/app.css', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
+  'js/app.js', 'js/books.js', 'js/db.js', 'js/imaging.js', 'js/ocr.js', 'js/pdfdoc.js', 'js/player.js', 'js/text.js',
+  'js/tts-worker.js', 'js/voices.js',
+];
+
+self.addEventListener('install', (e) => {
+  e.waitUntil(caches.open(APP).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+});
+
+self.addEventListener('activate', (e) => {
+  e.waitUntil((async () => {
+    for (const k of await caches.keys()) {
+      if ((k.startsWith('app-') && k !== APP)) await caches.delete(k);
+    }
+    await self.clients.claim();
+  })());
+});
+
+self.addEventListener('fetch', (e) => {
+  const url = new URL(e.request.url);
+  if (e.request.method !== 'GET' || url.origin !== location.origin) return;
+  if (url.pathname.includes('/vendor/')) {
+    e.respondWith((async () => {
+      const cache = await caches.open(LIBS);
+      const hit = await cache.match(e.request);
+      if (hit) return hit;
+      const res = await fetch(e.request);
+      if (res.ok) cache.put(e.request, res.clone());
+      return res;
+    })());
+    return;
+  }
+  e.respondWith((async () => {
+    const cache = await caches.open(APP);
+    try {
+      const res = await fetch(e.request);
+      if (res.ok) cache.put(e.request, res.clone());
+      return res;
+    } catch {
+      return (await cache.match(e.request, { ignoreSearch: true })) || (await cache.match('index.html'));
+    }
+  })());
+});

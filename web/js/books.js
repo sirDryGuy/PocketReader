@@ -1,0 +1,148 @@
+// Library: adding books and getting each page's text (cached).
+import * as db from './db.js';
+import { openPDF, pdfTitle, pageTextLayer, renderPage, letterCount } from './pdfdoc.js';
+import { recognize } from './ocr.js';
+import { cleanPlain } from './text.js';
+
+const docs = new Map(); // bookId → Promise<PDFDocumentProxy>
+const inflight = new Map(); // `${id}:${page}` → Promise<string>
+
+export async function listBooks() {
+  const books = await db.all('books');
+  return books.sort((a, b) => (b.opened || b.created) - (a.opened || a.created));
+}
+
+export const getBook = (id) => db.get('books', id);
+export const saveBook = (book) => db.put('books', book);
+
+export async function addPDF(file) {
+  const doc = await openPDF(file);
+  const id = db.newId();
+  const name = (file.name || 'Document').replace(/\.pdf$/i, '').replace(/[_]+/g, ' ');
+  const book = {
+    id, kind: 'pdf', title: await pdfTitle(doc, name), pageCount: doc.numPages,
+    created: Date.now(), opened: 0, page: 0, sentence: 0, stopAfterPage: null,
+  };
+  await db.put('files', file, id);
+  await db.put('books', book);
+  docs.set(id, Promise.resolve(doc));
+  return book;
+}
+
+/** Saves scanned pages (JPEG blobs + recognized text) as a book. */
+export async function addScan(title, pages) {
+  const id = db.newId();
+  for (let i = 0; i < pages.length; i++) {
+    await db.put('images', pages[i].blob, `${id}:${i}`);
+    await db.put('texts', pages[i].text, `${id}:${i}`);
+  }
+  const book = {
+    id, kind: 'scan', title, pageCount: pages.length,
+    created: Date.now(), opened: 0, page: 0, sentence: 0, stopAfterPage: null,
+  };
+  await db.put('books', book);
+  return book;
+}
+
+export async function addText(title, pageTexts) {
+  const id = db.newId();
+  for (let i = 0; i < pageTexts.length; i++) await db.put('texts', pageTexts[i], `${id}:${i}`);
+  const book = {
+    id, kind: 'text', title, pageCount: pageTexts.length,
+    created: Date.now(), opened: 0, page: 0, sentence: 0, stopAfterPage: null,
+  };
+  await db.put('books', book);
+  return book;
+}
+
+function getDoc(book) {
+  if (!docs.has(book.id)) {
+    const p = db.get('files', book.id).then((blob) => {
+      if (!blob) throw new Error('This PDF is missing from storage.');
+      return openPDF(blob);
+    });
+    p.catch(() => docs.delete(book.id));
+    docs.set(book.id, p);
+  }
+  return docs.get(book.id);
+}
+
+export function closeDocs() {
+  for (const [id, p] of docs) p.then((d) => d.destroy()).catch(() => {});
+  docs.clear();
+}
+
+/** Text of one page. Image-only PDF pages are read with OCR. `onOCR` is called when OCR starts. */
+export function pageText(book, index, onOCR) {
+  const key = `${book.id}:${index}`;
+  if (inflight.has(key)) return inflight.get(key);
+  const p = (async () => {
+    const cached = await db.get('texts', key);
+    if (typeof cached === 'string') return cached;
+    if (book.kind !== 'pdf') return '';
+    const doc = await getDoc(book);
+    let text = await pageTextLayer(doc, index);
+    if (letterCount(text) < 40) {
+      onOCR?.();
+      const canvas = await renderPage(doc, index, 2000);
+      const ocr = await recognize(canvas, canvas.width, canvas.height);
+      if (ocr.length >= text.length) text = ocr;
+      canvas.width = canvas.height = 0;
+    }
+    await db.put('texts', text, key);
+    return text;
+  })();
+  inflight.set(key, p);
+  p.finally(() => inflight.delete(key));
+  return p;
+}
+
+/** A picture of the page, for the "show page" view. Returns a Blob or canvas. */
+export async function pageImage(book, index) {
+  if (book.kind === 'scan') return db.get('images', `${book.id}:${index}`);
+  if (book.kind === 'pdf') return renderPage(await getDoc(book), index, 1400);
+  return null;
+}
+
+export async function deleteBook(id) {
+  docs.get(id)?.then((d) => d.destroy()).catch(() => {});
+  docs.delete(id);
+  await db.deleteBook(id);
+}
+
+export async function ensureWelcome() {
+  const flag = localStorageGet('pr-welcomed');
+  if (flag) return;
+  localStorageSet('pr-welcomed', '1');
+  if ((await db.all('books')).length) return;
+  await addWelcome();
+}
+
+export const addWelcome = () => addText('Welcome to Pocket Reader', WELCOME.map(cleanPlain));
+
+function localStorageGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
+function localStorageSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
+
+const WELCOME = [
+`Welcome to Pocket Reader
+
+Pocket Reader reads books out loud. Press the big play button at the bottom of the screen and it starts reading from where you left off. The sentence it is reading lights up, so you can follow along.
+
+Tap any sentence to jump there. The arrows next to the play button skip back or ahead one sentence, and the slider moves through the pages.
+
+The button on the left sets the speed. The moon on the right is a sleep timer. When time runs out, reading stops.`,
+`Listening with the screen locked
+
+The first time you press play, Pocket Reader downloads a natural voice, about sixty megabytes. After that it works without the internet.
+
+The voice runs on your phone and turns the book into audio a few pages ahead of where you are listening. That audio keeps playing when you lock the screen, just like music, and you can pause or skip from the lock screen or your headphones.
+
+The status line above the slider shows how much is ready. Before a long walk or drive, open the menu and choose Get ready to listen, so a good stretch of the book is prepared before you lock the phone.`,
+`Reading a real book
+
+Go back to your library and tap Scan. Take a photo of each page. Pocket Reader finds the page edges and straightens the page, and you can drag the corners if it guessed wrong. When you are done, tap Make book. The words on each page are recognized right on your phone.
+
+Already have a PDF? Tap Open PDF and pick it from Files.
+
+Tip: add Pocket Reader to your Home Screen from the Safari share button, so it opens full screen like a normal app.`,
+];
