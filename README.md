@@ -1,5 +1,63 @@
 # Pocket Reader
 
+Scan book pages or open PDFs, and listen to them on your iPhone, with the screen locked, like music.
+
+There are two versions in this repo:
+
+- **Web app** (`web/`). You open it in Safari and add it to your Home Screen. There's nothing to sideload and no 7-day limit. This is the easy one.
+- **Native iPhone app** (`PocketReader/`). It needs sideloading. See further down.
+
+## Web app
+
+Address: **https://sirdryguy.github.io/PocketReader/**
+
+### Turning it on (one time)
+
+1. Merge this branch into `main`.
+2. On GitHub, open the repo's **Settings › Pages**. Under **Build and deployment › Source**, choose **GitHub Actions**.
+3. Every push to `main` that changes `web/` now publishes the site (`.github/workflows/pages.yml`). The first run takes a minute or two. You can watch it under the **Actions** tab.
+
+### Putting it on your iPhone
+
+1. Open the address above in **Safari**.
+2. Tap the **Share** button, then **Add to Home Screen**.
+3. Open Pocket Reader from the Home Screen icon. It runs full screen and works offline after the first use.
+
+### What it does
+
+- **Open PDF:** pick a PDF from Files. If a page has no text layer (a scanned PDF), it's read with OCR.
+- **Scan pages:** take photos (or pick them from Photos). It finds the page edges, straightens the page and evens out shadows. You can drag the corners, turn the page, or reorder pages. Then the words are recognized on the phone (Tesseract) and saved as a book.
+- **Listening with the screen locked:** a natural neural voice (Piper) runs on the phone. It turns the book into real audio a few pages ahead of you, and that audio plays through the normal media player. So it keeps going with the screen locked, and you get lock-screen and headphone controls (play/pause, skip 15 s).
+  - The first time you press play, the voice downloads once (about 60 MB).
+  - The status line shows how much audio is ready ahead. **⋯ › Get ready to listen** makes 15 minutes to 2 hours of audio in advance. Do this before a walk or a drive, so you can lock the phone right away.
+- **Reading:** the sentence being read is highlighted, and you can tap any sentence to jump there. Speed runs from 0.75× to 3×. There's a sleep timer, a "stop after page" option, and an estimate of the time left. Each book remembers its place.
+- **Voices:** pick from about ten English voices (US and UK) under **⋯ › Voice**. The **iPhone voice** option uses Apple's built-in voices with no download, but iOS stops it when the screen locks.
+
+### Good to know
+
+- Books, scans and audio are stored only on your phone, in the browser's storage. The Home Screen app and a Safari tab each have **separate** storage.
+- Audio for pages you've already heard is deleted automatically to save space. **⋯ › Delete all saved audio** in the library clears the rest.
+- If audio ever stops while the phone is locked, it's usually because it caught up with the audio that was ready. Use **Get ready to listen** before locking.
+
+### Files (web)
+
+| File | What it does |
+| --- | --- |
+| `web/js/player.js` | Reading engine: makes audio ahead, plays it with lock-screen controls, sleep timer, speed, position saving |
+| `web/js/tts-worker.js` | Piper neural voice (ONNX Runtime + espeak-ng phonemizer) running in a background worker |
+| `web/js/text.js` | Reading order for two-column pages, drops page numbers and headers, paragraphs, sentence splitting |
+| `web/js/pdfdoc.js` | PDF text and page rendering (pdf.js) |
+| `web/js/ocr.js` | Text recognition (Tesseract) |
+| `web/js/imaging.js` | Page detection, straightening and shadow cleanup for scans |
+| `web/js/books.js`, `web/js/db.js` | Library and on-phone storage (IndexedDB) |
+| `web/js/app.js`, `web/index.html`, `web/css/app.css` | Screens |
+| `web/sw.js` | Offline support |
+| `web/vendor/` | Copies of pdf.js, Tesseract, ONNX Runtime Web and the Piper phonemizer, so the app doesn't depend on other websites (voices still download from Hugging Face) |
+
+---
+
+## Native iPhone app
+
 An iPhone app that reads books out loud.
 
 - **Open PDF**: pick a PDF from Files, or share one to Pocket Reader from another app.
@@ -10,11 +68,11 @@ An iPhone app that reads books out loud.
 
 It uses only Apple's built-in frameworks: SwiftUI, PDFKit, VisionKit, Vision, AVFoundation and NaturalLanguage.
 
-## How it gets built
+### How it gets built
 
 You can't compile iPhone apps on Windows, so GitHub builds it on a Mac in the cloud. Every push to `main` runs `.github/workflows/build.yml`. That workflow generates the Xcode project from `project.yml` with XcodeGen, builds an unsigned app, and attaches `PocketReader.ipa` to a new release on the repo's **Releases** page.
 
-## Installing on your iPhone (free Apple ID)
+### Installing on your iPhone (free Apple ID)
 
 One-time setup on the PC:
 
@@ -29,11 +87,11 @@ Each install:
 
 With a free Apple ID, the app stops opening after **7 days**. To renew it, plug in and run Sideloadly again. Your books are kept. With a paid Apple Developer account ($99/year) it lasts a year.
 
-## Better voices
+### Better voices
 
 The default iPhone voices sound robotic. For a natural one, open **Settings › Accessibility › Spoken Content › Voices › English**, then download an **Enhanced** or **Premium** voice (for example "Ava (Premium)"). Pick it in Pocket Reader's **⋯ › Voice…** menu.
 
-## Files
+### Files (native)
 
 | File | What it does |
 | --- | --- |

@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pocket Reader</title>
+<meta name="description" content="Scan pages or open PDFs and listen to them, even with the screen locked.">
+<meta name="theme-color" content="#f7f4ee" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#16161a" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Pocket Reader">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+
+<!-- Library -->
+<section id="library" class="screen">
+  <header class="bar">
+    <h1>Pocket Reader</h1>
+    <button class="icon-btn" id="lib-menu-btn" aria-label="Settings">⋯</button>
+  </header>
+  <main class="scroll">
+    <div class="add-row">
+      <label class="add-btn">
+        <input type="file" id="pick-pdf" accept="application/pdf,.pdf" hidden>
+        <span class="add-ico">📄</span><span>Open PDF</span>
+      </label>
+      <button class="add-btn" id="scan-btn"><span class="add-ico">📷</span><span>Scan pages</span></button>
+    </div>
+    <ul id="book-list" class="book-list"></ul>
+    <p id="lib-empty" class="muted center" hidden>No books yet. Open a PDF or scan some pages.</p>
+    <p id="install-hint" class="hint" hidden>
+      Tip: tap the Share button in Safari, then <b>Add to Home Screen</b>, so Pocket Reader opens full screen like an app.
+    </p>
+  </main>
+</section>
+
+<!-- Reader -->
+<section id="reader" class="screen" hidden>
+  <header class="bar">
+    <button class="icon-btn" id="back-btn" aria-label="Library">‹</button>
+    <h2 id="book-title" class="title"></h2>
+    <button class="icon-btn" id="reader-menu-btn" aria-label="Menu">⋯</button>
+  </header>
+  <main class="scroll" id="page-scroll">
+    <div id="page-text" class="page-text"></div>
+    <div id="page-image-wrap" class="page-image" hidden></div>
+  </main>
+  <footer class="controls">
+    <div id="status" class="status"></div>
+    <div class="slider-row">
+      <span id="page-label">Page 1 of 1</span>
+      <span id="time-left"></span>
+    </div>
+    <input type="range" id="page-slider" min="1" max="1" value="1" aria-label="Page">
+    <div class="buttons">
+      <button id="speed-btn" class="pill" aria-label="Speed">1×</button>
+      <button id="prev-btn" class="round" aria-label="Back one sentence">⏮</button>
+      <button id="play-btn" class="play" aria-label="Play">▶</button>
+      <button id="next-btn" class="round" aria-label="Ahead one sentence">⏭</button>
+      <button id="sleep-btn" class="pill" aria-label="Sleep timer">☾</button>
+    </div>
+  </footer>
+</section>
+
+<!-- Scanner -->
+<section id="scanner" class="screen" hidden>
+  <header class="bar">
+    <button class="text-btn" id="scan-cancel">Cancel</button>
+    <h2 class="title">Scan pages</h2>
+    <button class="text-btn strong" id="scan-done" disabled>Make book</button>
+  </header>
+  <main class="scroll">
+    <div class="add-row">
+      <label class="add-btn">
+        <input type="file" id="take-photo" accept="image/*" capture="environment" hidden>
+        <span class="add-ico">📷</span><span>Take photo</span>
+      </label>
+      <label class="add-btn">
+        <input type="file" id="pick-photos" accept="image/*" multiple hidden>
+        <span class="add-ico">🖼️</span><span>From Photos</span>
+      </label>
+    </div>
+    <p class="muted small center">Tap a page to fix its corners or turn it.</p>
+    <ul id="scan-list" class="scan-list"></ul>
+  </main>
+</section>
+
+<!-- Corner editor -->
+<section id="editor" class="screen dark" hidden>
+  <header class="bar">
+    <button class="text-btn" id="edit-delete">Delete</button>
+    <h2 class="title">Adjust page</h2>
+    <button class="text-btn strong" id="edit-done">Done</button>
+  </header>
+  <div id="edit-stage" class="edit-stage">
+    <canvas id="edit-canvas"></canvas>
+    <svg id="edit-svg"></svg>
+  </div>
+  <footer class="edit-tools">
+    <button class="pill" id="edit-rotate">↻ Turn</button>
+    <button class="pill" id="edit-full">Whole photo</button>
+    <button class="pill" id="edit-auto">Auto</button>
+  </footer>
+</section>
+
+<!-- Sheets / dialogs -->
+<div id="sheet-backdrop" class="backdrop" hidden></div>
+<div id="sheet" class="sheet" hidden role="dialog" aria-modal="true"></div>
+<div id="busy" class="busy" hidden><div class="busy-box"><div class="spinner"></div><div id="busy-text">Working…</div></div></div>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
