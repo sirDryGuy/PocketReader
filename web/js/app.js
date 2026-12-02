@@ -52,8 +52,9 @@ function closeSheet(value) {
 $('#sheet-backdrop').addEventListener('click', () => closeSheet(null));
 
 /** Bottom sheet. items: [{label, sub, check, danger, value}] → resolves the chosen value (or null). */
-function sheet({ title, text, items = [], input, inputType = 'text', inputValue = '', okLabel = 'OK' }) {
+function sheet({ title, text, items = [], input, inputType = 'text', inputValue = '', okLabel = 'OK', closeLabel = 'Cancel' }) {
   if (sheetResolve) closeSheet(null);
+  items = items.filter(Boolean); // menus leave out options that don't apply as null
   const box = $('#sheet');
   box.replaceChildren();
   if (title) box.append(el('h3', {}, title));
@@ -72,7 +73,7 @@ function sheet({ title, text, items = [], input, inputType = 'text', inputValue 
     b.addEventListener('click', () => closeSheet(it.value === '__ok' ? field.value : it.value));
     box.append(b);
   }
-  box.append(el('button', { class: 'item cancel', onclick: () => closeSheet(null) }, 'Cancel'));
+  box.append(el('button', { class: 'item cancel', onclick: () => closeSheet(null) }, closeLabel));
   $('#sheet-backdrop').hidden = false;
   box.hidden = false;
   if (field) {
@@ -83,7 +84,7 @@ function sheet({ title, text, items = [], input, inputType = 'text', inputValue 
 }
 
 function toast(msg) {
-  return sheet({ title: msg, items: [] });
+  return sheet({ title: msg, items: [], closeLabel: 'OK' });
 }
 
 // ---------------- Library ----------------
@@ -968,7 +969,13 @@ async function pageChars(pages, token) {
   return out;
 }
 
-async function updateEstimate() {
+function updateEstimate() {
+  dl.est = null; // the old numbers belong to other choices (or another book)
+  dl.estimating = workOutEstimate();
+  return dl.estimating;
+}
+
+async function workOutEstimate() {
   const token = ++dl.estToken;
   const box = $('#dl-estimate');
   const scope = dlScopes().find((x) => x.id === dl.scope);
@@ -977,6 +984,7 @@ async function updateEstimate() {
   if (!chars) return;
   const total = chars.reduce((a, b) => a + b, 0);
   const caps = await exporter.capabilities();
+  if (token !== dl.estToken) return;
   const fast = dl.format === 'audio' || caps.fastVideo;
   const e = exporter.estimate({
     chars: total, sentences: Math.max(1, Math.round(total / 90)), speed: dl.speed, format: dl.format,
@@ -1004,8 +1012,14 @@ $('#dl-back').addEventListener('click', () => { show('reader'); renderReader(tru
 
 $('#dl-go').addEventListener('click', async () => {
   if (dl.result) return saveDownload(dl.result);
-  if (!dl.est) return;
+  if (dl.job) return;
   const unlocked = dl.format === 'video' ? exporter.unlockForRecording() : null; // needs the tap
+  if (!dl.est) {
+    // Still working out the size for the current choices: wait for it.
+    $('#dl-go').disabled = true;
+    try { await dl.estimating; } catch {} // it sets the button back as it finishes
+    if (!dl.est || dl.job) return;
+  }
   const b = reader.book;
   const est = dl.est;
   if (reader.playing) reader.pause();

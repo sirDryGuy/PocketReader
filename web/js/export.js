@@ -198,17 +198,24 @@ export async function make({ tts, title, chapterOf, pages, speed, format, onProg
         onProgress?.({ fraction: doneChars / totalChars, page: pi + 1, pages: total, stage: 'making' });
       }
     }
+    // Short downloads still teach the estimates how fast this phone is.
+    if (busy > 1 && made > 2) onSpeed?.(made / busy);
   }
 
   if (format === 'audio') {
     let mp3 = null;
-    await speakAll({
-      sentence: (i, pcm, rate, gap) => {
-        if (!mp3) mp3 = new Mp3Stream(rate, 64);
-        if (pcm.length) mp3.push(pcm);
-        mp3.silence(Math.round(gap * rate));
-      },
-    });
+    try {
+      await speakAll({
+        sentence: (i, pcm, rate, gap) => {
+          if (!mp3) mp3 = new Mp3Stream(rate, 64);
+          if (pcm.length) mp3.push(pcm);
+          mp3.silence(Math.round(gap * rate));
+        },
+      });
+    } catch (err) {
+      mp3?.cancel(); // otherwise the encoder keeps everything made so far
+      throw err;
+    }
     if (!mp3) throw new Error('There’s no text to read in what you picked.');
     return { blob: await mp3.finish(), ext: 'mp3', mime: 'audio/mpeg' };
   }
@@ -291,25 +298,32 @@ async function makeFast({ c, canvas, ctx, state, setPage, speakAll, check }) {
     ad.close();
     t += data.length / outRate;
   };
-  await speakAll({
-    page: (index, content) => setPage(index, content),
-    sentence: async (i, pcm, rate, gap) => {
-      if (failure) throw failure;
-      state.sentence = i;
-      state.progress = state.progressFn();
-      drawFrame(ctx, state);
-      const start = t;
-      pushAudio(pcm, rate);
-      pushAudio(new Float32Array(Math.round(gap * rate)), rate);
-      await showFor(start, t - start);
-      while (aenc.encodeQueueSize > 20) await new Promise((r) => setTimeout(r, 5));
-    },
-  });
-  if (!frames) throw new Error('There’s no text to read in what you picked.');
-  await venc.flush();
-  await aenc.flush();
-  if (failure) throw failure;
-  venc.close(); aenc.close();
+  const closeEncoders = () => {
+    for (const e of [venc, aenc]) { try { if (e.state !== 'closed') e.close(); } catch {} }
+  };
+  try {
+    await speakAll({
+      page: (index, content) => setPage(index, content),
+      sentence: async (i, pcm, rate, gap) => {
+        if (failure) throw failure;
+        state.sentence = i;
+        state.progress = state.progressFn();
+        drawFrame(ctx, state);
+        const start = t;
+        pushAudio(pcm, rate);
+        pushAudio(new Float32Array(Math.round(gap * rate)), rate);
+        await showFor(start, t - start);
+        while (aenc.encodeQueueSize > 20) await new Promise((r) => setTimeout(r, 5));
+      },
+    });
+    if (!frames) throw new Error('There’s no text to read in what you picked.');
+    await venc.flush();
+    await aenc.flush();
+    if (failure) throw failure;
+  } finally {
+    // Also when stopped or failed: phones only have a few encoders, and a left-open one can block the next try.
+    closeEncoders();
+  }
   muxer.finalize();
   return { blob: new Blob([muxer.target.buffer], { type: 'video/mp4' }), ext: 'mp4', mime: 'video/mp4' };
 }
@@ -329,15 +343,21 @@ async function makeRealtime({ c, canvas, ctx, state, setPage, speakAll, check, o
   // 1. Make all the audio (as one MP3) and remember when each sentence starts.
   const marks = []; // {t, page, content, sentence}
   let mp3 = null, pageInfo = null;
-  await speakAll({
-    page: (index, content) => { pageInfo = { index, content }; },
-    sentence: (i, pcm, rate, gap) => {
-      if (!mp3) mp3 = new Mp3Stream(rate, 64);
-      marks.push({ t: mp3.seconds + (marks.length ? MP3_DELAY : 0), page: pageInfo.index, content: pageInfo.content, sentence: i });
-      if (pcm.length) mp3.push(pcm);
-      mp3.silence(Math.round(gap * rate));
-    },
-  });
+  try {
+    await speakAll({
+      page: (index, content) => { pageInfo = { index, content }; },
+      sentence: (i, pcm, rate, gap) => {
+        if (!mp3) mp3 = new Mp3Stream(rate, 64);
+        marks.push({ t: mp3.seconds + (marks.length ? MP3_DELAY : 0), page: pageInfo.index, content: pageInfo.content, sentence: i });
+        if (pcm.length) mp3.push(pcm);
+        mp3.silence(Math.round(gap * rate));
+      },
+    });
+  } catch (err) {
+    mp3?.cancel();
+    unlocked?.actx?.close().catch(() => {});
+    throw err;
+  }
   if (!mp3) throw new Error('There’s no text to read in what you picked.');
   const audioBlob = await mp3.finish();
   check();
@@ -396,7 +416,8 @@ export async function saveFile(blob, name, mime) {
   const file = new File([blob], name, { type: mime });
   if (navigator.canShare?.({ files: [file] })) {
     try {
-      await navigator.share({ files: [file], title: name });
+      // Only the file: sharing extra items alongside it can hide "Save Video" on iPhone.
+      await navigator.share({ files: [file] });
       return 'shared';
     } catch (err) {
       if (err.name === 'AbortError') return 'cancelled';

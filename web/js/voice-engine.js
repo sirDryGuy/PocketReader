@@ -49,7 +49,15 @@ export class TTSWorker {
       this.w.postMessage({ type: 'speak', id, text, speed });
     });
   }
-  terminate() { this.w.terminate(); }
+  /** Stops the worker. Anything still waiting for it fails with an AbortError instead of waiting forever. */
+  terminate() {
+    this.w.terminate();
+    const err = new DOMException('The voice was stopped.', 'AbortError');
+    this.loadWaiter?.reject(err);
+    this.loadWaiter = null;
+    for (const p of this.pending.values()) p.reject(err);
+    this.pending.clear();
+  }
 }
 
 let encoder = null;

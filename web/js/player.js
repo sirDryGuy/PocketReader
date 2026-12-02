@@ -87,7 +87,11 @@ export class Reader extends EventTarget {
 
   async open(book) {
     this.stop();
+    this.endBackgroundWork();
     this.book = book;
+    this.readySecs = null;
+    this.readyAudio = 0;
+    this.status = '';
     this.page = Math.min(book.page || 0, Math.max(0, book.pageCount - 1));
     this.sentence = book.sentence || 0;
     this.contents.clear();
@@ -106,11 +110,23 @@ export class Reader extends EventTarget {
 
   close() {
     this.stop();
+    this.endBackgroundWork();
     this.savePosition();
     this.book = null;
     this.dropSegments();
     this.contents.clear();
+    this.status = '';
+    this.readySecs = null;
+    this.metaLabel = null;
+    const ms = navigator.mediaSession;
+    if (ms) { try { ms.metadata = null; ms.playbackState = 'none'; } catch {} }
+  }
+
+  /** Stops "Get ready" and "Build up" so nothing keeps working (or starts playing) after leaving the book. */
+  endBackgroundWork() {
     this.prepareTarget = 0;
+    this.buildTarget = 0;
+    this.releaseWakeLock();
   }
 
   async content(page) {
@@ -139,6 +155,12 @@ export class Reader extends EventTarget {
     page = Math.max(0, Math.min(this.book.pageCount - 1, page));
     const wasPlaying = this.playing;
     this.gen++;
+    if (wasPlaying && this.mode() === 'neural') {
+      // Silence the old spot right away; loading the new page can take a while (e.g. reading a page image).
+      this.waiting = true;
+      this.current = null;
+      this.audio.pause();
+    }
     this.page = page;
     this.sentence = sentence;
     this.emit('page');
@@ -278,6 +300,7 @@ export class Reader extends EventTarget {
 
   playSegment(seg, sentence) {
     this.current = seg;
+    this.playGen = this.gen; // audio events from before a jump are ignored (see onTime / onEnded)
     this.setPos(seg.page, sentence);
     const t = seg.starts[sentence - seg.from] ?? 0;
     this.switching = true;
@@ -304,7 +327,9 @@ export class Reader extends EventTarget {
 
   onTime() {
     const seg = this.current;
-    if (!seg || !this.playing || this.mode() !== 'neural') return;
+    // After a tap, skip or page change the old audio may still report its position until the new
+    // spot starts; that must not move the reader back.
+    if (!seg || !this.playing || this.mode() !== 'neural' || this.playGen !== this.gen) return;
     const t = this.audio.currentTime;
     let i = 0;
     while (i + 1 < seg.starts.length && seg.starts[i + 1] <= t + 0.03) i++;
@@ -318,14 +343,16 @@ export class Reader extends EventTarget {
 
   async onEnded() {
     const seg = this.current;
-    if (!seg || !this.playing || this.mode() !== 'neural') return;
+    if (!seg || !this.playing || this.mode() !== 'neural' || this.playGen !== this.gen) return;
+    const gen = this.gen;
     const next = await this.nextPos(seg.page, seg.to);
+    if (gen !== this.gen || !this.playing) return; // the listener moved meanwhile
     if (!next || this.stopsBefore(seg.page, next.page)) {
       this.finishedOrStopped(seg.page, next);
       return;
     }
     const nextSeg = this.segments.get(`${next.page}:${next.sentence}`) || (await this.findSegment(next.page, next.sentence));
-    if (!this.playing) return;
+    if (gen !== this.gen || !this.playing) return;
     this.setPos(next.page, next.sentence);
     if (nextSeg) this.playSegment(nextSeg, next.sentence);
     else { this.waiting = true; this.current = null; this.emit(); }
@@ -376,29 +403,54 @@ export class Reader extends EventTarget {
     this.current = null;
   }
 
-  audioKey(page) { return `${this.voiceId}:${this.book.id}:${page}`; }
+  /** Where a piece of a page's audio is stored. A page made in one go is stored under the page's own key. */
+  audioKey(page, from = 0) {
+    const base = `${this.voiceId}:${this.book.id}:${page}`;
+    return from ? `${base}:${from}` : base;
+  }
 
-  /** A ready segment that contains (page, sentence), from memory or storage. */
+  /** The pieces of a page's audio in storage (info only, no audio loaded). */
+  async storedPieces(page) {
+    const base = this.audioKey(page);
+    const out = [];
+    const add = (key, r) => { if (r) out.push({ key, page, from: r.from || 0, to: r.to, starts: r.starts, duration: r.duration }); };
+    try {
+      add(base, await db.get('audio', base));
+      for (const [key, r] of await db.range('audio', base + ':', base + ':￿')) add(key, r);
+    } catch {}
+    return out;
+  }
+
+  /**
+   * A ready segment that contains (page, sentence), from memory or storage.
+   * With playable = false only its info is needed, so the audio isn't loaded.
+   */
   async findSegment(page, sentence, playable = true) {
-    for (const seg of this.segments.values()) {
-      if (seg.page === page && seg.from <= sentence && sentence <= seg.to) return seg;
+    const inMemory = () => {
+      for (const seg of this.segments.values()) {
+        if (seg.page === page && seg.from <= sentence && sentence <= seg.to) return seg;
+      }
+      return null;
+    };
+    const mem = inMemory();
+    if (mem || !this.book) return mem;
+    const book = this.book;
+    let pieces = this.meta.get(page);
+    if (!pieces) {
+      pieces = await this.storedPieces(page);
+      if (book !== this.book) return null;
+      this.meta.set(page, pieces);
     }
-    if (!playable) {
-      const meta = this.meta.get(page);
-      if (meta) return meta.to >= sentence ? meta : null;
-    }
-    const rec = await db.get('audio', this.audioKey(page)).catch(() => null);
-    if (rec && !playable) {
-      const meta = { page, from: 0, to: rec.to, starts: rec.starts, duration: rec.duration, full: true };
-      this.meta.set(page, meta);
-      return rec.to >= sentence ? meta : null;
-    }
-    if (rec && rec.to >= sentence) {
-      const seg = { page, from: 0, to: rec.to, starts: rec.starts, duration: rec.duration, url: URL.createObjectURL(rec.blob), full: true };
-      this.segments.set(`${page}:0`, seg);
-      return seg;
-    }
-    return null;
+    const info = pieces.find((x) => x.from <= sentence && sentence <= x.to);
+    if (!info || !playable) return info || null;
+    const rec = await db.get('audio', info.key).catch(() => null);
+    if (book !== this.book) return null;
+    if (!rec) { this.meta.delete(page); return null; }
+    const again = inMemory(); // loaded by another call meanwhile
+    if (again) return again;
+    const seg = { page, from: info.from, to: info.to, starts: info.starts, duration: info.duration, url: URL.createObjectURL(rec.blob) };
+    this.segments.set(`${page}:${seg.from}`, seg);
+    return seg;
   }
 
   /** Loads the next couple of segments into memory so they can start instantly, even when locked. */
@@ -421,15 +473,23 @@ export class Reader extends EventTarget {
   async ensureVoice() {
     if (this.voiceReady) return this.voiceReady;
     const voice = voiceById(this.voiceId) || voiceById(DEFAULT_VOICE);
-    this.tts = new TTSWorker();
-    this.tts.onProgress = (loaded, total) => {
+    const tts = new TTSWorker();
+    this.tts = tts;
+    tts.onProgress = (loaded, total) => {
+      if (this.tts !== tts) return;
       const pct = total ? Math.round((loaded / total) * 100) : 0;
       this.setStatus(total ? `Downloading voice… ${pct}%` : `Downloading voice… ${(loaded / 1e6).toFixed(0)} MB`);
     };
     this.setStatus('Loading voice…');
-    this.voiceReady = this.tts.load(voice).then(() => { this.setStatus(''); });
-    this.voiceReady.catch(() => { this.voiceReady = null; this.tts?.terminate(); this.tts = null; });
-    return this.voiceReady;
+    const ready = tts.load(voice).then(() => { if (this.tts === tts) this.setStatus(''); });
+    this.voiceReady = ready;
+    ready.catch(() => {
+      // Only forget this worker; a newer one (after a voice change) must be left alone.
+      if (this.voiceReady === ready) this.voiceReady = null;
+      if (this.tts === tts) this.tts = null;
+      tts.terminate();
+    });
+    return ready;
   }
 
   /** Seconds of audio ready from the current position onward, and where the ready audio runs out. */
@@ -456,8 +516,11 @@ export class Reader extends EventTarget {
 
   /** Renders audio ahead of the listener until enough is ready. One loop runs at a time. */
   async pump() {
-    if (this.pumping || this.mode() !== 'neural') return;
+    if (this.mode() !== 'neural') return;
+    // Already running: make sure it looks again once it finishes (e.g. it may be ending just now).
+    if (this.pumping) { this.pumpAgain = true; return; }
     this.pumping = true;
+    this.pumpAgain = false;
     try {
       while (this.book && (this.playing || this.prepareTarget || this.buildTarget)) {
         const gen = this.gen;
@@ -490,59 +553,78 @@ export class Reader extends EventTarget {
           break;
         }
         if (book !== this.book) break;
-        const urgent = secs < URGENT && this.playing;
-        await this.render(gap.page, gap.sentence, urgent, gen);
+        // Running low while playing: make a smaller piece so it's ready in time. When the listener is
+        // waiting, a sentence or two; otherwise as much as can be made before the ready audio runs out.
+        let limit = 0;
+        if (this.playing && secs < URGENT) {
+          limit = this.waiting || secs < 1 ? 160 : Math.max(160, secs * this.speedOfMaking() * this.charsPerSecond * 0.5);
+        }
+        await this.render(gap.page, gap.sentence, limit, gen);
       }
     } catch (err) {
-      console.error(err);
-      this.setStatus('Something went wrong making audio: ' + err.message);
+      if (err?.name !== 'AbortError') { // AbortError: the voice was changed; the new voice takes over
+        console.error(err);
+        this.setStatus('Something went wrong making audio: ' + err.message);
+      }
     } finally {
       this.pumping = false;
+      if (this.pumpAgain) { this.pumpAgain = false; this.pump(); }
     }
   }
 
-  async render(page, from, urgent, gen) {
+  /**
+   * Makes the audio for `page` from sentence `from` to the end of the page, or only about `limit`
+   * characters of it when time is short. Stops early where audio for the page already exists.
+   */
+  async render(page, from, limit, gen) {
     const c = await this.content(page);
     const n = c.sentences.length;
-    if (!n) {
-      // Empty page: store an empty marker so it's skipped.
-      return;
-    }
+    if (!n) return; // an empty page: reading skips it
     const book = this.book;
+    const tts = this.tts;
+    if (!tts) return;
     const len = (i) => c.sentences[i].end - c.sentences[i].start;
     let to = n - 1;
-    if (urgent) {
-      // Start quickly: a sentence or two first, the rest of the page next.
-      to = from;
-      let chars = len(from);
-      while (to + 1 < n && chars + len(to + 1) <= 160) { to++; chars += len(to); }
+    // Don't make again what's already made further on in this page.
+    for (const s of [...this.segments.values(), ...(this.meta.get(page) || [])]) {
+      if (s.page === page && s.from > from && s.from - 1 < to) to = s.from - 1;
+    }
+    if (limit) {
+      let end = from, chars = len(from);
+      while (end + 1 <= to && chars + len(end + 1) <= limit) { end++; chars += len(end); }
+      to = end;
     }
     if (this.waiting && page === this.page) this.setStatus('Preparing audio…');
     const starts = [];
     let total = 0, rate = 22050, chars = 0, busy = 0, made = 0;
     let mp3 = null;
     const abandon = () => { mp3?.cancel(); };
-    for (let i = from; i <= to; i++) {
-      if (book !== this.book) return abandon();
-      if (gen !== this.gen && (page < this.page || page > this.page + 3)) return abandon(); // listener moved away
-      // The listener is waiting for different audio: drop this job so theirs starts sooner.
-      if (this.waiting && this.playing && !(page === this.page && from <= this.sentence && this.sentence <= to)) return abandon();
-      const text = speakable(sentenceText(c, i));
-      starts.push(i === from ? 0 : total / rate + MP3_DELAY);
-      let pcm = new Float32Array(0);
-      if (/[\p{L}\p{N}]/u.test(text)) {
-        const t0 = performance.now();
-        const out = await this.tts.speak(text);
-        busy += (performance.now() - t0) / 1000;
-        pcm = out.pcm; rate = out.sampleRate;
-        made += pcm.length / rate;
+    try {
+      for (let i = from; i <= to; i++) {
+        if (book !== this.book || tts !== this.tts) return abandon();
+        if (gen !== this.gen && (page < this.page || page > this.page + 3)) return abandon(); // listener moved away
+        // The listener is waiting for different audio: drop this job so theirs starts sooner.
+        if (this.waiting && this.playing && !(page === this.page && from <= this.sentence && this.sentence <= to)) return abandon();
+        const text = speakable(sentenceText(c, i));
+        starts.push(i === from ? 0 : total / rate + MP3_DELAY);
+        let pcm = new Float32Array(0);
+        if (/[\p{L}\p{N}]/u.test(text)) {
+          const t0 = performance.now();
+          const out = await tts.speak(text);
+          busy += (performance.now() - t0) / 1000;
+          pcm = out.pcm; rate = out.sampleRate;
+          made += pcm.length / rate;
+        }
+        if (!mp3) mp3 = new Mp3Stream(rate);
+        chars += text.length;
+        if (pcm.length) mp3.push(pcm);
+        total += pcm.length;
+        const gap = Math.round(rate * (i === n - 1 ? PAGE_GAP : c.paragraphEnds.has(i) ? PARAGRAPH_GAP : SENTENCE_GAP));
+        mp3.silence(gap); total += gap;
       }
-      if (!mp3) mp3 = new Mp3Stream(rate);
-      chars += text.length;
-      if (pcm.length) mp3.push(pcm);
-      total += pcm.length;
-      const gap = Math.round(rate * (i === n - 1 ? PAGE_GAP : c.paragraphEnds.has(i) ? PARAGRAPH_GAP : SENTENCE_GAP));
-      mp3.silence(gap); total += gap;
+    } catch (err) {
+      abandon();
+      throw err;
     }
     const duration = total / rate + MP3_DELAY;
     if (duration > 3 && chars > 40) {
@@ -551,11 +633,11 @@ export class Reader extends EventTarget {
     }
     if (made > 2 && busy > 0.2) this.noteRenderSpeed(made / busy);
     const blob = await mp3.finish();
-    if (book !== this.book) return;
-    const seg = { page, from, to, starts, duration, url: URL.createObjectURL(blob), full: from === 0 && to === n - 1 };
-    if (seg.full) {
-      db.put('audio', { blob, to, starts, duration, created: Date.now() }, this.audioKey(page)).catch(() => {});
-    }
+    if (book !== this.book || tts !== this.tts) return;
+    const seg = { page, from, to, starts, duration, url: URL.createObjectURL(blob) };
+    // Every piece is kept, so nothing has to be made again after the app closes or the listener goes back.
+    db.put('audio', { blob, from, to, starts, duration, created: Date.now() }, this.audioKey(page, from))
+      .then(() => { if (book === this.book) this.meta.delete(page); }).catch(() => {});
     this.segments.set(`${page}:${from}`, seg);
     if (this.status === 'Preparing audio…') this.setStatus('');
     // If the listener is waiting for exactly this audio, start it.
