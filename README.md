@@ -23,6 +23,12 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 2. Tap the **Share** button, then **Add to Home Screen**.
 3. Open Pocket Reader from the Home Screen icon. It runs full screen and works offline after the first use.
 
+### Updating
+
+The app checks for a new version when you open it (and about once an hour while it's open). When there is one, an **Update available** banner shows at the top of the library. Tap it, then **Update now**: the new version downloads, the app restarts, and it says what's new. Your books, audio, music and reading places are kept. You can also check yourself under **⋯ › Check for updates** in the library. The version you have is shown in the library's bottom corner.
+
+A new version reaches the app once it's merged into `main` and the publish run has finished. Each release bumps `APP_VERSION` and writes a line about it in `APP_NOTES` (`web/js/version.js`).
+
 ### What it does
 
 - **Open PDF:** pick a PDF from Files. If a page has no text layer (a scanned PDF), it's read with OCR.
@@ -66,14 +72,15 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 | `web/js/music-gen.js` | Background music: composes lofi, jazz and study songs (chords, bass, drums, melody) and plays them through synth voices and reverb with Web Audio, a few bars at a time |
 | `web/js/music.js` | Background music player: makes songs ahead, saves them as MP3s, plays them on their own audio element alongside the voice, volume levels |
 | `web/js/icons.js` | The app's line icons |
-| `web/js/version.js` | The version number shown in the library's corner (bump it with each release) |
+| `web/js/version.js` | The version number shown in the library's corner and a line on what's new; the app reads it from the website to offer updates (bump it with each release) |
+| `web/js/update.js` | Updating from inside the app: checks the website's version, downloads every app file fresh, then restarts |
 | `web/js/text.js` | Reading order for two-column pages, drops page numbers and headers, paragraphs, sentence splitting |
 | `web/js/pdfdoc.js` | PDF text and page rendering (pdf.js); skips running headers and footers that repeat on nearby pages (e.g. "Free eBooks at Planet eBook.com") |
 | `web/js/ocr.js` | Text recognition (Tesseract) |
 | `web/js/imaging.js` | Page detection, straightening and shadow cleanup for scans |
 | `web/js/books.js`, `web/js/db.js` | Library and on-phone storage (IndexedDB) |
 | `web/js/app.js`, `web/index.html`, `web/css/app.css` | Screens |
-| `web/sw.js` | Offline support |
+| `web/sw.js` | Offline support (app files are checked with the website each time, so updates aren't hidden by old cached copies) |
 | `web/vendor/` | Copies of pdf.js, Tesseract, ONNX Runtime Web, the Piper phonemizer, an MP3 encoder (lamejs) and an MP4 muxer, so the app doesn't depend on other websites (voices still download from Hugging Face) |
 
 ---

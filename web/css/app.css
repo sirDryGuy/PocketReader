@@ -122,6 +122,17 @@ button { font: inherit; color: inherit; }
   background: var(--accent-soft); font-size: 15px;
 }
 
+/* Update banner at the top of the library */
+.update-banner {
+  display: flex; align-items: center; gap: 12px; width: 100%; margin: 0 0 14px; padding: 12px 14px;
+  border: 0; border-radius: 14px; background: var(--accent-soft); color: var(--text);
+  font: inherit; font-size: 15px; text-align: left; cursor: pointer;
+}
+.update-banner[hidden] { display: none; }
+.update-banner .sub { display: block; color: var(--muted); font-size: 14px; margin-top: 2px; }
+.update-ico { color: var(--accent); display: grid; place-items: center; flex: none; }
+.update-banner:active { transform: scale(.99); }
+
 /* Reader */
 .page-text {
   font-family: "New York", "Iowan Old Style", Georgia, serif;

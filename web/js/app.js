@@ -9,7 +9,8 @@ import { icon, iconEl, hydrateIcons } from './icons.js';
 import { fmtTime } from './voice-engine.js';
 import * as exporter from './export.js';
 import { pageContent } from './text.js';
-import { APP_VERSION } from './version.js';
+import { APP_VERSION, APP_NOTES } from './version.js';
+import { checkForUpdate, downloadUpdate, justUpdatedFrom } from './update.js';
 import { Music, STYLES, LEVELS, clearMusic } from './music.js';
 
 const $ = (s) => document.querySelector(s);
@@ -168,18 +169,79 @@ $('#lib-menu-btn').addEventListener('click', async () => {
     text: used,
     items: [
       ...voices.map((id) => ({ label: `Remove voice: ${voiceById(id).label}`, value: 'rm:' + id, danger: true })),
+      { label: 'Check for updates', sub: `You have version ${APP_VERSION}`, value: 'update' },
       { label: 'Delete all saved audio', sub: 'Audio and music are made again when you listen.', value: 'audio' },
       { label: 'Show the welcome guide', value: 'welcome' },
     ],
   });
   if (!choice) return;
-  if (choice.startsWith('rm:')) { await removeVoice(choice.slice(3)); toast('Voice removed.'); }
+  if (choice === 'update') updateMenu();
+  else if (choice.startsWith('rm:')) { await removeVoice(choice.slice(3)); toast('Voice removed.'); }
   else if (choice === 'audio') { await reader.clearAudio(); await clearMusic().catch(() => {}); toast('Saved audio deleted.'); }
   else if (choice === 'welcome') {
     await books.addWelcome();
     renderLibrary();
   }
 });
+
+// ---------------- Updates ----------------
+
+let latestUpdate = null; // what the last check found
+let lastUpdateCheck = 0;
+
+function showUpdate(info) {
+  latestUpdate = info;
+  $('#update-banner').hidden = !info?.newer;
+  if (info?.newer) $('#update-text').textContent = `Version ${info.latest} is ready (you have ${info.current}). Tap to update.`;
+}
+$('#update-banner').addEventListener('click', () => updateMenu(latestUpdate));
+
+/** Checks the website for a newer version (unless `info` is already known) and offers to update. */
+async function updateMenu(info) {
+  if (!info?.newer) {
+    busy('Checking for updates…');
+    try {
+      info = await checkForUpdate();
+      lastUpdateCheck = Date.now();
+    } catch (e) {
+      busy(null);
+      return toast(navigator.onLine === false ? 'You’re offline. Connect to the internet to check for updates.' : `Couldn’t check for updates. ${e.message}`);
+    }
+    busy(null);
+    showUpdate(info);
+  }
+  if (!info.newer) return toast(`You have the latest version (${info.current}).`);
+  const v = await sheet({
+    title: `Update to version ${info.latest}?`,
+    text: `You have version ${info.current}.${info.notes ? ` What’s new: ${info.notes}` : ''} Your books, audio and reading places are kept.`,
+    items: [{ label: 'Update now', sub: 'Takes a few seconds, then the app restarts', value: 'go' }],
+    closeLabel: 'Later',
+  });
+  if (v === 'go') installUpdate();
+}
+
+async function installUpdate() {
+  if (reader.playing) reader.pause();
+  music.pause();
+  reader.savePosition();
+  busy('Downloading the update…');
+  try {
+    await downloadUpdate((f) => busy(`Downloading the update… ${Math.round(f * 100)}%`));
+  } catch (e) {
+    busy(null);
+    return toast(`The update didn’t finish downloading, so nothing changed. ${e.message} Try again later.`);
+  }
+  busy('Restarting…');
+  location.reload();
+}
+
+/** A quiet check now and then; if there's an update, the library shows a banner. */
+async function autoCheckUpdate() {
+  if (Date.now() - lastUpdateCheck < 60 * 60 * 1000 || navigator.onLine === false) return;
+  lastUpdateCheck = Date.now();
+  try { showUpdate(await checkForUpdate()); } catch {}
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) autoCheckUpdate(); });
 
 // ---------------- Reader ----------------
 
@@ -465,10 +527,12 @@ $('#reader-menu-btn').addEventListener('click', async () => {
       { label: showingImage ? 'Show text' : 'Show page picture', value: 'image' },
       { label: 'Download…', sub: 'Save a video or audio of the reading', value: 'download' },
       { label: 'Larger text', value: 'bigger' },
+      latestUpdate?.newer ? { label: `Update to version ${latestUpdate.latest}…`, sub: `You have ${APP_VERSION}`, value: 'update' } : null,
       { label: 'Smaller text', value: 'smaller' },
     ].filter(Boolean),
   });
   if (v === 'download') openDownload();
+  else if (v === 'update') updateMenu(latestUpdate);
   else if (v === 'chapters') openChapters();
   else if (v === 'addch') addChapterHere();
   else if (v === 'prepare') prepareMenu();
@@ -1332,9 +1396,12 @@ async function start() {
   // Pick up where you left off: reopen the book that was open when the app was last closed.
   const last = lastBook.get();
   if (last) await openBook(last);
-  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
+  const from = justUpdatedFrom();
+  if (from) toast(`Updated to version ${APP_VERSION}. ${APP_NOTES}`);
+  setTimeout(autoCheckUpdate, 3000);
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) reader.savePosition(); });
 window.addEventListener('pagehide', () => reader.savePosition());
