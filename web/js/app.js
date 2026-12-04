@@ -186,9 +186,17 @@ let lastUserScroll = 0;
 $('#page-scroll').addEventListener('touchmove', () => { lastUserScroll = Date.now(); }, { passive: true });
 $('#page-scroll').addEventListener('wheel', () => { lastUserScroll = Date.now(); }, { passive: true });
 
+// The book that was open, so the app can go straight back to it after the phone closes it.
+const LAST_BOOK = 'pr-last-book';
+const lastBook = {
+  get() { try { return localStorage.getItem(LAST_BOOK); } catch { return null; } },
+  set(id) { try { if (id) localStorage.setItem(LAST_BOOK, id); else localStorage.removeItem(LAST_BOOK); } catch {} },
+};
+
 async function openBook(id) {
   const b = await books.getBook(id);
-  if (!b) return;
+  if (!b) { if (lastBook.get() === id) lastBook.set(null); return; }
+  lastBook.set(id);
   show('reader');
   $('#book-title').textContent = b.title;
   showingImage = false;
@@ -199,6 +207,7 @@ async function openBook(id) {
 }
 
 $('#back-btn').addEventListener('click', () => {
+  lastBook.set(null); // went back on purpose: start in the library next time
   reader.close();
   show('library');
   renderLibrary();
@@ -1260,9 +1269,13 @@ async function start() {
   $('#app-version').textContent = `v${APP_VERSION}`;
   await books.ensureWelcome();
   await renderLibrary();
+  // Pick up where you left off: reopen the book that was open when the app was last closed.
+  const last = lastBook.get();
+  if (last) await openBook(last);
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) reader.savePosition(); });
+window.addEventListener('pagehide', () => reader.savePosition());
 start();
