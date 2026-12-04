@@ -60,6 +60,7 @@ export class Reader extends EventTarget {
           this.current && this.audio.getAttribute('src') === this.current.url) {
         this.playing = false;
         this.emit();
+        this.emit('interrupted');
       }
     });
     this.audio.addEventListener('play', () => {

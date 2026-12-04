@@ -41,12 +41,17 @@ Address: **https://sirdryguy.github.io/PocketReader/**
   Before you start, it shows the length, how long it will take to make, and the file size. Finished downloads stay under **Downloads** in the library, so you can save them again.
   - Videos are made much faster than real time where the browser can encode video directly (WebCodecs). Otherwise the video is recorded in real time, and the estimate says so.
 - **Reading:** the sentence being read is highlighted, and you can tap any sentence to jump there. Speed runs from 0.75× to 3×. There's a sleep timer, a "stop after page" option, and an estimate of the time left. Each book remembers its place.
+- **Background music:** tap the headphones at the top of a book (or **⋯ › Background music…**) and pick **Lofi**, **Jazz** or **Study**. Calm music then plays quietly under the voice whenever the book is being read, and it keeps going with the screen locked.
+  - The songs are composed and played on the phone, so there's always a new one (endless hours, never the same song twice) and nothing to download. Each is about 3 minutes; the first one takes a moment to make.
+  - **Volume…** sets how loud the music is next to the voice: Quiet, Medium or Louder. (iPhones don't let web apps set an audio volume, so the volume is part of the song. Changing it makes the song again at the new level and picks up at the same spot.) **Skip this song** moves on to the next.
+  - The voice comes first: music is only made while enough of the book's audio is ready. The last 8 songs of each style are kept, to play again if a new one can't be made in time.
+  - If the phone pauses the reading the moment the music starts (some phones won't play two sounds at once), the music turns itself off and reading carries on.
 - **Voices:** pick from about ten English voices (US and UK) under **⋯ › Voice**. The **iPhone voice** option uses Apple's built-in voices with no download, but iOS stops it when the screen locks.
 
 ### Good to know
 
 - Books, scans and audio are stored only on your phone, in the browser's storage. The Home Screen app and a Safari tab each have **separate** storage.
-- Audio for pages you've already heard is deleted automatically to save space. **⋯ › Delete all saved audio** in the library clears the rest.
+- Audio for pages you've already heard is deleted automatically to save space. **⋯ › Delete all saved audio** in the library clears the rest, including saved music.
 - If audio ever stops while the phone is locked, it's usually because it caught up with the audio that was ready. Use **Get ready to listen** before locking.
 
 ### Files (web)
@@ -57,7 +62,9 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 | `web/js/tts-worker.js` | Piper neural voice (ONNX Runtime + espeak-ng phonemizer) running in a background worker |
 | `web/js/chapters.js` | Finding chapters (bookmarks or headings) and which pages belong to the chosen chapters |
 | `web/js/export.js` | Downloads: highlighted-text video (H.264 + AAC MP4, or real-time recording) and MP3 audio, with estimates |
-| `web/js/voice-engine.js`, `web/js/encode-worker.js` | Voice worker wrapper and MP3 encoding in the background |
+| `web/js/voice-engine.js`, `web/js/encode-worker.js` | Voice worker wrapper and MP3 encoding (mono or stereo) in the background |
+| `web/js/music-gen.js` | Background music: composes lofi, jazz and study songs (chords, bass, drums, melody) and plays them through synth voices and reverb with Web Audio, a few bars at a time |
+| `web/js/music.js` | Background music player: makes songs ahead, saves them as MP3s, plays them on their own audio element alongside the voice, volume levels |
 | `web/js/icons.js` | The app's line icons |
 | `web/js/version.js` | The version number shown in the library's corner (bump it with each release) |
 | `web/js/text.js` | Reading order for two-column pages, drops page numbers and headers, paragraphs, sentence splitting |

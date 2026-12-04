@@ -10,6 +10,7 @@ import { fmtTime } from './voice-engine.js';
 import * as exporter from './export.js';
 import { pageContent } from './text.js';
 import { APP_VERSION } from './version.js';
+import { Music, STYLES, LEVELS, clearMusic } from './music.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {
@@ -25,6 +26,8 @@ const el = (tag, attrs = {}, ...kids) => {
 
 const reader = new Reader();
 window.pocketReader = reader; // handy for debugging from the console
+const music = new Music();
+window.pocketMusic = music;
 let fontSize = Number(localStorage.getItem('pr-font') || 19);
 document.documentElement.style.setProperty('--font-size', fontSize + 'px');
 
@@ -165,13 +168,13 @@ $('#lib-menu-btn').addEventListener('click', async () => {
     text: used,
     items: [
       ...voices.map((id) => ({ label: `Remove voice: ${voiceById(id).label}`, value: 'rm:' + id, danger: true })),
-      { label: 'Delete all saved audio', sub: 'Audio is made again when you listen.', value: 'audio' },
+      { label: 'Delete all saved audio', sub: 'Audio and music are made again when you listen.', value: 'audio' },
       { label: 'Show the welcome guide', value: 'welcome' },
     ],
   });
   if (!choice) return;
   if (choice.startsWith('rm:')) { await removeVoice(choice.slice(3)); toast('Voice removed.'); }
-  else if (choice === 'audio') { await reader.clearAudio(); toast('Saved audio deleted.'); }
+  else if (choice === 'audio') { await reader.clearAudio(); await clearMusic().catch(() => {}); toast('Saved audio deleted.'); }
   else if (choice === 'welcome') {
     await books.addWelcome();
     renderLibrary();
@@ -329,6 +332,59 @@ reader.addEventListener('page', () => renderReader(true));
 reader.addEventListener('ready', renderStatus);
 reader.addEventListener('tick', () => renderReader(false));
 
+// ---------------- Background music ----------------
+
+/** Music plays while the book is being read. */
+function syncMusic() {
+  if (reader.playing && music.on) music.play();
+  else if (!reader.playing) music.pause();
+  $('#music-btn').classList.toggle('on', music.on);
+}
+reader.addEventListener('change', syncMusic);
+// The voice comes first: music isn't made while the reading is about to run out of audio (and only
+// with plenty ready when nobody is waiting for the music).
+music.shouldWait = (urgent) => reader.waiting || reader.buildTarget > 0 ||
+  (reader.pumping && (reader.readySecs ?? 0) < (urgent ? 10 : 45));
+
+// If the phone stops the reading as soon as the music starts, the two can't play together here:
+// turn the music off and carry on reading.
+reader.addEventListener('interrupted', () => {
+  if (!music.on || !music.startedAt || Date.now() - music.startedAt > 3000) return;
+  music.setStyle('off');
+  syncMusic();
+  reader.play();
+  toast('Music turned off: this phone paused the reading when the music started.');
+});
+
+async function musicMenu() {
+  const v = await sheet({
+    title: 'Background music',
+    text: 'Calm music plays quietly under the voice while the book is read. Each song is made on your phone, so it never repeats and needs no internet.',
+    items: [
+      { label: 'Off', value: 'off', check: !music.on },
+      ...Object.entries(STYLES).map(([k, s]) => ({ label: s.label, sub: s.sub, value: k, check: music.style === k })),
+      music.on ? { label: 'Volume…', sub: `${LEVELS[music.level].label} (next to the voice)`, value: 'level' } : null,
+      music.on && music.title ? { label: 'Skip this song', sub: `Playing: ${music.title}`, value: 'skip' } : null,
+    ],
+    closeLabel: 'Done',
+  });
+  if (!v) return;
+  music.unlock(); // still during the tap
+  if (v === 'level') {
+    const l = await sheet({
+      title: 'Music volume',
+      text: 'How loud the music is next to the voice. The phone’s volume buttons change both.',
+      items: Object.entries(LEVELS).map(([k, x]) => ({ label: x.label, value: k, check: music.level === k })),
+    });
+    if (l) music.setLevel(l);
+  } else if (v === 'skip') music.next();
+  else music.setStyle(v);
+  syncMusic();
+}
+$('#music-btn').addEventListener('click', musicMenu);
+music.addEventListener('change', () => $('#music-btn').classList.toggle('on', music.on));
+$('#music-btn').classList.toggle('on', music.on);
+
 $('#play-btn').addEventListener('click', onPlayTap);
 
 /**
@@ -338,6 +394,7 @@ $('#play-btn').addEventListener('click', onPlayTap);
 async function onPlayTap() {
   if (reader.playing) return reader.pause();
   if (reader.buildTarget) return reader.cancelPrepare();
+  if (music.on) music.unlock(); // must happen during the tap
   if (reader.mode() !== 'neural') return reader.play();
   reader.unlockAudio(); // must happen during the tap
   const plan = await reader.headStartPlan();
@@ -402,6 +459,7 @@ $('#reader-menu-btn').addEventListener('click', async () => {
       { label: 'Add a chapter here', sub: `Starts a chapter at page ${reader.page + 1}`, value: 'addch' },
       neural ? { label: 'Get ready to listen…', sub: 'Make audio ahead so it plays with the screen locked', value: 'prepare' } : null,
       { label: 'Voice…', sub: neural ? voiceById(reader.voiceId)?.label : 'iPhone voice', value: 'voice' },
+      { label: 'Background music…', sub: music.on ? `${STYLES[music.style].label} · ${LEVELS[music.level].label}` : 'Off', value: 'music' },
       { label: 'Go to page…', value: 'goto' },
       { label: b.stopAfterPage ? `Stop after page ${b.stopAfterPage}…` : 'Stop after page…', value: 'stop' },
       { label: showingImage ? 'Show text' : 'Show page picture', value: 'image' },
@@ -415,6 +473,7 @@ $('#reader-menu-btn').addEventListener('click', async () => {
   else if (v === 'addch') addChapterHere();
   else if (v === 'prepare') prepareMenu();
   else if (v === 'voice') voiceMenu();
+  else if (v === 'music') musicMenu();
   else if (v === 'goto') {
     const n = await sheet({ title: `Go to page (1–${b.pageCount})`, input: 'Page number', inputType: 'number', okLabel: 'Go' });
     if (n && Number(n) >= 1) reader.goTo(Math.min(Number(n), b.pageCount) - 1, 0);
@@ -604,6 +663,7 @@ $('#ch-none').addEventListener('click', () => setSelection([]));
 $('#ch-play').addEventListener('click', async () => {
   const b = reader.book;
   if (reader.mode() === 'neural') reader.unlockAudio(); // must happen during the tap
+  if (music.on) music.unlock();
   const rs = ranges(b).filter((r) => !b.selected || b.selected.includes(r.index));
   const cur = chapterAt(b, reader.page);
   const inside = !rs.length || rs.some((r) => r.index === cur);

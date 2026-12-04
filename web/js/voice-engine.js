@@ -82,18 +82,20 @@ function encoderWorker() {
   return encoder;
 }
 
-/** Builds one MP3 from pieces of audio, encoded in a background worker. */
+/** Builds one MP3 from pieces of audio, encoded in a background worker. Mono, or stereo with channels = 2. */
 export class Mp3Stream {
-  constructor(sampleRate, kbps = 48) {
+  constructor(sampleRate, kbps = 48, channels = 1) {
     this.id = ++streamSeq;
     this.sampleRate = sampleRate;
     this.samples = 0;
-    encoderWorker().postMessage({ type: 'start', id: this.id, sampleRate, kbps });
+    encoderWorker().postMessage({ type: 'start', id: this.id, sampleRate, kbps, channels });
   }
-  push(pcm) {
+  /** Adds audio: one channel, or left and right for stereo. */
+  push(pcm, right) {
     this.samples += pcm.length;
     const copy = pcm.slice(); // the original may still be needed (e.g. for video)
-    encoderWorker().postMessage({ type: 'chunk', id: this.id, pcm: copy }, [copy.buffer]);
+    const r = right ? right.slice() : null;
+    encoderWorker().postMessage({ type: 'chunk', id: this.id, pcm: copy, right: r }, r ? [copy.buffer, r.buffer] : [copy.buffer]);
   }
   silence(n) {
     this.samples += n;

@@ -70,6 +70,7 @@ button { font: inherit; color: inherit; }
 .text-btn.strong { font-weight: 600; }
 .text-btn:disabled { opacity: .4; }
 .icon-btn:active, .text-btn:active { background: var(--accent-soft); }
+.icon-btn.on { background: var(--accent-soft); }
 
 .scroll {
   flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch;
