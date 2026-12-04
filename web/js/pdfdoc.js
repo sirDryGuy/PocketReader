@@ -27,8 +27,59 @@ export async function pdfTitle(doc, fallback) {
   return fallback;
 }
 
-/** The PDF's own text for a page, in reading order. */
+/**
+ * The PDF's own text for a page, in reading order. Running headers and footers (a line such as
+ * "Free eBooks at Planet eBook.com 12" or "34 Pride and Prejudice" repeated at the top or bottom of
+ * nearby pages) are left out, so they aren't read aloud on every page.
+ */
 export async function pageTextLayer(doc, index) {
+  const lines = await linesOf(doc, index);
+  const near = [index - 1, index + 1, index - 2, index + 2].filter((j) => j >= 0 && j < doc.numPages);
+  const others = await Promise.all(near.map((j) => linesOf(doc, j).then(edgeKeys).catch(() => null)));
+  const kept = lines.filter((l) => {
+    const zone = edgeZone(l);
+    if (!zone) return true;
+    const k = runningKey(l.text);
+    return !others.some((e) => e && e[zone].has(k));
+  });
+  return assemble(order(kept));
+}
+
+// Lines near a page's top or bottom edge are where running headers and footers sit.
+const EDGE = 0.1;
+const edgeZone = (l) => (l.top < EDGE ? 'top' : l.bottom > 1 - EDGE ? 'bottom' : null);
+/** A line's text without page numbers, for comparing headers and footers across pages. */
+const runningKey = (t) => t.toLowerCase().replace(/\d+/g, ' ').replace(/[^\p{L}]+/gu, ' ').trim();
+/** Keys of a page's lines that could be running headers or footers: {top: Set, bottom: Set}. */
+function edgeKeys(lines) {
+  const out = { top: new Set(), bottom: new Set() };
+  for (const l of lines) {
+    const zone = edgeZone(l);
+    if (!zone || l.text.length > 90) continue;
+    const k = runningKey(l.text);
+    // Too short to be sure, or a chapter heading (those must stay, even on nearby pages).
+    if (k.replace(/ /g, '').length < 4 || /^(chapter|chap|part|book|section|letter|act)\b/.test(k)) continue;
+    out[zone].add(k);
+  }
+  return out;
+}
+
+// Recently read pages' lines, so comparing with nearby pages doesn't read each page many times.
+const lineCache = new WeakMap(); // doc → Map(index → Promise<lines>)
+function linesOf(doc, index) {
+  let m = lineCache.get(doc);
+  if (!m) { m = new Map(); lineCache.set(doc, m); }
+  if (!m.has(index)) {
+    const p = readLines(doc, index);
+    m.set(index, p);
+    p.catch(() => m.delete(index));
+    if (m.size > 16) m.delete(m.keys().next().value);
+  }
+  return m.get(index);
+}
+
+/** A page's printed lines with positions (0..1, origin top-left). */
+async function readLines(doc, index) {
   const page = await doc.getPage(index + 1);
   const vp = page.getViewport({ scale: 1 });
   const content = await page.getTextContent();
@@ -66,7 +117,7 @@ export async function pageTextLayer(doc, index) {
     out.push({ text, minX: minX / W, maxX: maxX / W, top: (l.y - l.size) / H, bottom: l.y / H });
   }
   page.cleanup();
-  return assemble(order(out));
+  return out;
 }
 
 /** Renders a page to a canvas about `targetWidth` pixels wide. */

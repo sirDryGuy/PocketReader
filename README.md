@@ -35,6 +35,7 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 - **Downloads:** tap the download button at the top of a book. You choose:
   - **What to include:** this page, this chapter, the chapters you picked, a page range, or the whole book.
   - **Format:** a **video** (the text, with each sentence highlighted as it's read; it saves to Photos through the share sheet's **Save Video**) or **audio only** (MP3; it saves to Files).
+  - **Files:** when what you include covers more than one chapter, make **one file** or **one file per chapter**. Chapter files are numbered in reading order and saved all at once (**Save Videos** in the share sheet), or tap one to save just that chapter. If you stop partway, the chapters already made are kept.
   - **Speed:** the reading speed for the download.
 
   Before you start, it shows the length, how long it will take to make, and the file size. Finished downloads stay under **Downloads** in the library, so you can save them again.
@@ -60,7 +61,7 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 | `web/js/icons.js` | The app's line icons |
 | `web/js/version.js` | The version number shown in the library's corner (bump it with each release) |
 | `web/js/text.js` | Reading order for two-column pages, drops page numbers and headers, paragraphs, sentence splitting |
-| `web/js/pdfdoc.js` | PDF text and page rendering (pdf.js) |
+| `web/js/pdfdoc.js` | PDF text and page rendering (pdf.js); skips running headers and footers that repeat on nearby pages (e.g. "Free eBooks at Planet eBook.com") |
 | `web/js/ocr.js` | Text recognition (Tesseract) |
 | `web/js/imaging.js` | Page detection, straightening and shadow cleanup for scans |
 | `web/js/books.js`, `web/js/db.js` | Library and on-phone storage (IndexedDB) |
