@@ -41,13 +41,26 @@ export class Music extends EventTarget {
     this.epoch = 0;        // bumps when the style or level changes, so songs being made for the old one are dropped
     this.filling = false;
     this.startedAt = 0;    // when music last started playing
-    this.recent = [];      // seeds played lately, so old songs aren't repeated back to back
+    this.recent = loadRecent(); // songs played lately ("style:seed"), so saved songs aren't repeated soon
+    this.skipPending = false; // "Skip" was tapped before the next song was ready
+    this.releveling = false;  // the playing song is being made again at a new volume
+    this.failures = 0;        // songs in a row that wouldn't play
     this.shouldWait = null; // (urgent) => true while making music would slow down something more important
-    this.audio.addEventListener('ended', () => {
-      if (this.current && this.audio.getAttribute('src') === this.current.url) this.advance();
-    });
+    const isCurrent = () => this.current && this.audio.getAttribute('src') === this.current.url;
+    this.audio.addEventListener('ended', () => { if (isCurrent()) this.advance(); });
     this.audio.addEventListener('playing', () => {
-      if (this.current && this.audio.getAttribute('src') === this.current.url) this.startedAt = Date.now();
+      if (isCurrent()) { this.startedAt = Date.now(); this.failures = 0; }
+    });
+    // A song that won't play (e.g. its saved copy was deleted): forget it and move on, rather than
+    // going quiet. A few failures in a row means something is wrong, so it stops trying.
+    this.audio.addEventListener('error', () => {
+      if (!isCurrent()) return;
+      const bad = this.current;
+      this.current = null;
+      URL.revokeObjectURL(bad.url);
+      db.del('music', `${bad.style}:${bad.level}:${bad.seed}`).catch(() => {});
+      if (++this.failures > 3) { console.warn('Music: songs won’t play'); this.emit(); return; }
+      this.advance();
     });
   }
 
@@ -131,7 +144,9 @@ export class Music extends EventTarget {
   load(t, at = 0) {
     const old = this.current;
     this.current = t;
-    this.recent = [t.seed, ...this.recent.filter((s) => s !== t.seed)].slice(0, 6);
+    const id = `${t.style}:${t.seed}`;
+    this.recent = [id, ...this.recent.filter((s) => s !== id)].slice(0, 30);
+    saveRecent(this.recent);
     this.audio.src = t.url;
     if (at > 0) {
       this.audio.addEventListener('loadedmetadata', () => {
@@ -146,10 +161,15 @@ export class Music extends EventTarget {
   /** Moves on to the next song: a new one if it's ready, otherwise one made earlier. */
   async advance(skip = false) {
     const epoch = this.epoch;
+    const before = this.current;
     this.skipPending = false;
     let t = this.queue.shift();
     if (!t) t = await this.stored().catch(() => null);
-    if (epoch !== this.epoch || !this.on) { if (t) URL.revokeObjectURL(t.url); return; }
+    // Stop if the style or level changed meanwhile, or another song was started meanwhile.
+    if (epoch !== this.epoch || !this.on || this.current !== before) {
+      if (t) { if (this.on && epoch === this.epoch && this.queue.length < AHEAD) this.queue.unshift(t); else URL.revokeObjectURL(t.url); }
+      return;
+    }
     if (t) this.load(t);
     else if (skip) this.skipPending = true; // fill() moves on when the next song is made
     else if (this.current) { this.audio.currentTime = 0; if (this.wanted) this.audio.play().catch(() => {}); }
@@ -249,10 +269,13 @@ export class Music extends EventTarget {
   async stored() {
     const rows = await db.range('music', `${this.style}:${this.level}:`, `${this.style}:${this.level}:￿`);
     if (!rows.length) return null;
-    const fresh = rows.filter(([, r]) => !this.recent.includes(r.seed));
-    const pool = fresh.length ? fresh : rows.filter(([, r]) => r.seed !== this.current?.seed);
+    // The one heard longest ago (or never), and never the song that just played.
+    const age = (r) => { const i = this.recent.indexOf(`${r.style}:${r.seed}`); return i < 0 ? Infinity : i; };
+    const pool = rows.filter(([, r]) => !(this.current && r.seed === this.current.seed && r.style === this.current.style));
     if (!pool.length) return null;
-    return track(pool[Math.floor(Math.random() * pool.length)][1]);
+    const best = Math.max(...pool.map(([, r]) => age(r)));
+    const picks = pool.filter(([, r]) => age(r) === best);
+    return track(picks[Math.floor(Math.random() * picks.length)][1]);
   }
 
   /** Keeps only the newest songs of a style. */
@@ -265,6 +288,14 @@ export class Music extends EventTarget {
       await db.del('music', k);
     }
   }
+}
+
+const RECENT = 'pr-music-recent';
+function loadRecent() {
+  try { const r = JSON.parse(localStorage.getItem(RECENT) || '[]'); return Array.isArray(r) ? r : []; } catch { return []; }
+}
+function saveRecent(list) {
+  try { localStorage.setItem(RECENT, JSON.stringify(list)); } catch {}
 }
 
 function track(rec) {
