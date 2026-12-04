@@ -285,6 +285,10 @@ input[type=range] { width: 100%; accent-color: var(--accent); margin: 6px 0 8px;
 .est-row { display: flex; justify-content: space-between; padding: 4px 0; font-size: 15px; }
 .est-row span { color: var(--muted); }
 .dl-progress { padding: 18vh 8px 0; text-align: center; }
+.dl-progress.compact { padding-top: 20px; }
+.dl-files { text-align: left; margin-top: 18px; }
+.dl-files .book { padding-top: 10px; padding-bottom: 10px; }
+.dl-files .book-cover { width: 36px; height: 36px; }
 .dl-stage { font-size: 18px; font-weight: 600; margin-bottom: 14px; }
 .bar-track { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin: 0 0 10px; }
 .bar-fill { height: 100%; width: 0; background: var(--accent); border-radius: 4px; transition: width .3s; }

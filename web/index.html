@@ -116,6 +116,10 @@
       </div>
       <h3 class="section-title">Format</h3>
       <div id="dl-format" class="choice-list" role="radiogroup"></div>
+      <div id="dl-split-wrap" hidden>
+        <h3 class="section-title">Files</h3>
+        <div id="dl-split" class="choice-list" role="radiogroup"></div>
+      </div>
       <h3 class="section-title">Reading speed</h3>
       <div id="dl-speed" class="segmented" role="radiogroup"></div>
       <div id="dl-estimate" class="estimate"></div>
@@ -127,9 +131,10 @@
       <p class="muted small">Keep Pocket Reader open on this screen until it’s done.</p>
     </div>
     <div id="dl-done" class="dl-progress" hidden>
-      <div class="dl-stage">Your download is ready</div>
+      <div id="dl-done-title" class="dl-stage">Your download is ready</div>
       <div id="dl-done-info" class="muted small"></div>
       <p id="dl-done-hint" class="muted small"></p>
+      <ul id="dl-files" class="book-list dl-files" hidden></ul>
     </div>
   </main>
   <footer class="controls dl-foot">

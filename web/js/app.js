@@ -881,7 +881,25 @@ $('#scan-done').addEventListener('click', async () => {
 // ---------------- Download ----------------
 
 const SPEED_CHOICES = [1, 1.25, 1.5, 2, 2.5, 3];
-const dl = { scope: null, format: 'video', speed: 1, job: null, result: null, est: null, estToken: 0 };
+const dl = { scope: null, format: 'video', speed: 1, split: localStorage.getItem('pr-dl-split') === '1', job: null, result: null, est: null, estToken: 0 };
+
+/** A download's pages split where chapters start: [{ci, title, pages, chars}]. One part if the book has no chapters. */
+function chapterParts(pages, chars) {
+  const b = reader.book;
+  const parts = [];
+  pages.forEach((p, k) => {
+    const ci = b.chapters?.length ? chapterAt(b, p) : -1;
+    let part = parts[parts.length - 1];
+    if (!part || part.ci !== ci) {
+      part = { ci, title: ci >= 0 ? b.chapters[ci].title : `From page ${p + 1}`, pages: [], chars: [] };
+      parts.push(part);
+    }
+    part.pages.push(p);
+    part.chars.push(chars ? chars[k] : 0);
+  });
+  return parts;
+}
+const sum = (a) => a.reduce((s, x) => s + x, 0);
 
 function choiceRow({ group, value, title, sub, iconName, checked, onPick }) {
   const row = el('button', { class: 'choice' + (checked ? ' on' : ''), role: 'radio', 'aria-checked': String(checked) },
@@ -940,6 +958,16 @@ function renderDownloadSetup() {
   $('#dl-format').replaceChildren(
     choiceRow({ group: 'format', value: 'video', iconName: 'video', title: 'Video', sub: 'The text, highlighted as it’s read · saves to Photos', checked: dl.format === 'video', onPick: (v) => { dl.format = v; renderDownloadSetup(); } }),
     choiceRow({ group: 'format', value: 'audio', iconName: 'audio', title: 'Audio only', sub: 'MP3 · saves to Files', checked: dl.format === 'audio', onPick: (v) => { dl.format = v; renderDownloadSetup(); } }));
+  // Several chapters: one file, or one file per chapter.
+  const parts = chapterParts(scopes.find((x) => x.id === dl.scope).pages).length;
+  $('#dl-split-wrap').hidden = parts < 2;
+  if (parts >= 2) {
+    const kind = dl.format === 'video' ? 'video' : 'MP3';
+    const pick = (v) => { dl.split = v; try { localStorage.setItem('pr-dl-split', v ? '1' : '0'); } catch {} renderDownloadSetup(); };
+    $('#dl-split').replaceChildren(
+      choiceRow({ group: 'split', value: false, title: 'One file', sub: `Everything in one ${kind}`, checked: !dl.split, onPick: pick }),
+      choiceRow({ group: 'split', value: true, title: 'One file per chapter', sub: `${parts} ${kind}s, saved together${dl.format === 'video' ? ' to Photos' : ''}`, checked: dl.split, onPick: pick }));
+  }
   $('#dl-speed').replaceChildren(...SPEED_CHOICES.map((x) => {
     const b = el('button', { class: 'seg' + (dl.speed === x ? ' on' : ''), role: 'radio', 'aria-checked': String(dl.speed === x) }, speedLabel(x));
     b.addEventListener('click', () => { dl.speed = x; renderDownloadSetup(); });
@@ -990,18 +1018,25 @@ async function workOutEstimate() {
     chars: total, sentences: Math.max(1, Math.round(total / 90)), speed: dl.speed, format: dl.format,
     charsPerSecond: reader.charsPerSecond, makeSpeed: reader.speedOfMaking(), fast,
   });
-  dl.est = { ...e, chars, pages: scope.pages, scope };
+  const parts = chapterParts(scope.pages, chars);
+  const split = dl.split && parts.length > 1;
+  dl.est = { ...e, chars, pages: scope.pages, scope, parts, split };
   const mb = e.bytes / 1e6;
   const rows = [
     ['Length', `about ${fmtTime(e.audioSecs)}`],
     ['Time to make', `about ${fmtTime(e.makeSecs)}`],
-    ['File size', `about ${mb < 1 ? '1' : Math.round(mb)} MB`],
+    [split ? 'Size, all files' : 'File size', `about ${mb < 1 ? '1' : Math.round(mb)} MB`],
   ];
+  if (split) rows.splice(1, 0, ['Files', `${parts.length}, one per chapter`]);
+  // The longest single file, for the memory warning below.
+  const longest = split ? e.audioSecs * Math.max(...parts.map((x) => sum(x.chars))) / (total || 1) : e.audioSecs;
   const notes = [];
   if (dl.format === 'video' && !caps.fastVideo && caps.record) notes.push('This phone records the video in real time, so making it takes about as long as the video itself, after the audio is made.');
   if (dl.format === 'video' && !caps.fastVideo && !caps.record) notes.push('This browser can’t make videos. Choose Audio only.');
   if (!reader.renderSpeed) notes.push('Times are a guess until this phone has made some audio; they get more accurate after you listen for a bit.');
-  if (dl.format === 'video' && e.audioSecs > 3 * 3600) notes.push('Very long videos may be too big for the phone’s memory. Try one chapter at a time.');
+  if (dl.format === 'video' && longest > 3 * 3600) notes.push(parts.length > 1 && !split
+    ? 'Very long videos may be too big for the phone’s memory. Choose One file per chapter.'
+    : 'Very long videos may be too big for the phone’s memory. Try fewer pages.');
   box.replaceChildren(
     ...rows.map(([k, v]) => el('div', { class: 'est-row' }, el('span', {}, k), el('b', {}, v))),
     ...notes.map((n) => el('p', { class: 'muted small' }, n)));
@@ -1011,7 +1046,7 @@ async function workOutEstimate() {
 $('#dl-back').addEventListener('click', () => { show('reader'); renderReader(true); });
 
 $('#dl-go').addEventListener('click', async () => {
-  if (dl.result) return saveDownload(dl.result);
+  if (dl.result) return saveDownloads(dl.result);
   if (dl.job) return;
   const unlocked = dl.format === 'video' ? exporter.unlockForRecording() : null; // needs the tap
   if (!dl.est) {
@@ -1035,53 +1070,70 @@ $('#dl-go').addEventListener('click', async () => {
   $('#dl-left').textContent = `About ${fmtTime(est.makeSecs)} to go`;
   reader.requestWakeLock();
   const started = Date.now();
+  const scopeName = est.scope.id === 'chapter' ? b.chapters[chapterAt(b, est.pages[0])].title
+    : est.scope.id === 'page' ? `Page ${est.pages[0] + 1}`
+    : est.scope.id === 'book' ? 'Whole book' : est.scope.sub;
+  const parts = est.split ? est.parts : [{ title: scopeName, pages: est.pages, chars: est.chars }];
+  const set = parts.length > 1 ? { id: db.newId(), title: `${b.title} · ${scopeName}`, size: parts.length } : null;
+  const totalChars = sum(est.chars) || 1;
+  // With the real-time video method, part of each file's time goes to recording it after the audio is made.
+  const realtime = dl.format === 'video' && !exporter.capabilitiesSync()?.fastVideo;
+  const makeShare = realtime ? Math.max(0.05, 1 - est.audioSecs / est.makeSecs) : 1;
+  const made = [];
+  let doneChars = 0;
   try {
     await reader.ensureVoice();
-    const scopeName = est.scope.id === 'chapter' ? b.chapters[chapterAt(b, est.pages[0])].title
-      : est.scope.id === 'page' ? `Page ${est.pages[0] + 1}`
-      : est.scope.id === 'book' ? 'Whole book' : est.scope.sub;
-    const result = await exporter.make({
-      tts: reader.tts, title: b.title, speed: dl.speed, format: dl.format, signal: abort.signal, unlocked,
-      onSpeed: (x) => reader.noteRenderSpeed(x),
-      chapterOf: (p) => { const i = chapterAt(b, p); return i >= 0 ? b.chapters[i].title : null; },
-      pages: est.pages.map((p, k) => ({ index: p, chars: est.chars[k], load: () => books.pageText(b, p) })),
-      onProgress: ({ fraction, page, pages, stage }) => {
-        $('#dl-bar').style.width = `${Math.round(fraction * 100)}%`;
-        $('#dl-stage').textContent = stage === 'recording' ? `Recording the video · ${Math.round(fraction * 100)}%` : `Making the reading · page ${page} of ${pages}`;
-        const spent = (Date.now() - started) / 1000;
-        // The real-time video method records for as long as the video lasts, after the audio is made.
-        const recordPart = dl.format === 'video' && !exporter.capabilitiesSync()?.fastVideo ? est.audioSecs : 0;
-        let left;
-        if (stage === 'recording') left = est.audioSecs * (1 - fraction);
-        else {
-          const makeTotal = fraction > 0.04 ? spent / fraction : est.makeSecs - recordPart;
-          left = makeTotal - spent + recordPart;
-        }
-        $('#dl-left').textContent = `About ${fmtTime(Math.max(1, left))} to go`;
-      },
-    });
-    const rec = {
-      id: db.newId(), title: `${b.title} · ${scopeName}`, kind: dl.format, blob: result.blob, ext: result.ext, mime: result.mime,
-      seconds: est.audioSecs, size: result.blob.size, speed: dl.speed, created: Date.now(),
-    };
-    try { await db.put('downloads', rec, rec.id); } catch {}
-    dl.result = rec;
-    $('#dl-progress').hidden = true;
-    $('#dl-done').hidden = false;
-    $('#dl-done-info').textContent = `${rec.kind === 'video' ? 'Video' : 'Audio'} · ${fmtTime(rec.seconds)} · ${(rec.size / 1e6).toFixed(1)} MB`;
-    $('#dl-done-hint').textContent = rec.kind === 'video'
-      ? 'Tap Save to Photos, then choose Save Video. It’s also kept under Downloads in your library.'
-      : 'Tap Save to Files, then choose where to keep it. It’s also kept under Downloads in your library.';
-    $('#dl-go').hidden = false;
-    $('#dl-go').replaceChildren(iconEl('share', 20), el('span', {}, rec.kind === 'video' ? 'Save to Photos' : 'Save to Files'));
-    $('#dl-cancel').hidden = true;
+    for (let k = 0; k < parts.length; k++) {
+      const part = parts[k];
+      const partChars = sum(part.chars) || 1;
+      const result = await exporter.make({
+        tts: reader.tts, title: b.title, speed: dl.speed, format: dl.format, signal: abort.signal, unlocked,
+        onSpeed: (x) => reader.noteRenderSpeed(x),
+        chapterOf: (p) => { const i = chapterAt(b, p); return i >= 0 ? b.chapters[i].title : null; },
+        pages: part.pages.map((p, i) => ({ index: p, chars: part.chars[i], load: () => books.pageText(b, p) })),
+        onProgress: ({ fraction, page, pages, stage }) => {
+          const within = stage === 'recording' ? makeShare + (1 - makeShare) * fraction : makeShare * fraction;
+          const overall = Math.min(1, (doneChars + within * partChars) / totalChars);
+          $('#dl-bar').style.width = `${Math.round(overall * 100)}%`;
+          const what = stage === 'recording' ? `Recording the video · ${Math.round(fraction * 100)}%` : `page ${page} of ${pages}`;
+          $('#dl-stage').textContent = set ? `Chapter ${k + 1} of ${parts.length} · ${what}`
+            : stage === 'recording' ? what : `Making the reading · ${what}`;
+          const spent = (Date.now() - started) / 1000;
+          const left = overall > 0.04 ? spent / overall - spent : est.makeSecs - spent;
+          $('#dl-left').textContent = `About ${fmtTime(Math.max(1, left))} to go`;
+        },
+      });
+      doneChars += partChars;
+      // Numbered, so the files sort in reading order.
+      const num = String(k + 1).padStart(String(parts.length).length, '0');
+      const rec = {
+        id: db.newId(), title: set ? `${b.title} · ${num} ${part.title}` : `${b.title} · ${scopeName}`,
+        kind: dl.format, blob: result.blob, ext: result.ext, mime: result.mime,
+        seconds: result.seconds || (est.audioSecs * partChars) / totalChars, size: result.blob.size, speed: dl.speed, created: Date.now(),
+        ...(set ? { set: set.id, setTitle: set.title, setSize: set.size, part: k + 1, partTitle: part.title } : {}),
+      };
+      try {
+        await db.put('downloads', rec, rec.id);
+        // Hold on to the stored copy rather than the one in memory: a long book makes many big files.
+        const back = await db.get('downloads', rec.id);
+        if (back?.blob) rec.blob = back.blob;
+      } catch {}
+      made.push(rec);
+    }
+    showDownloadDone(made);
   } catch (err) {
-    $('#dl-progress').hidden = true;
-    $('#dl-setup').hidden = false;
-    $('#dl-go').hidden = false;
-    $('#dl-cancel').hidden = true;
-    if (err.name !== 'AbortError') toast('Couldn’t make the download. ' + (err.message || ''));
-    renderDownloadSetup();
+    if (made.length) {
+      // Keep the chapters already made.
+      showDownloadDone(made, `Stopped after ${made.length} of ${parts.length} chapters.`);
+      if (err.name !== 'AbortError') toast('Couldn’t make the rest. ' + (err.message || ''));
+    } else {
+      $('#dl-progress').hidden = true;
+      $('#dl-setup').hidden = false;
+      $('#dl-go').hidden = false;
+      $('#dl-cancel').hidden = true;
+      if (err.name !== 'AbortError') toast('Couldn’t make the download. ' + (err.message || ''));
+      renderDownloadSetup();
+    }
   } finally {
     dl.job = null;
     reader.releaseWakeLock();
@@ -1090,43 +1142,112 @@ $('#dl-go').addEventListener('click', async () => {
 
 $('#dl-cancel').addEventListener('click', () => dl.job?.abort.abort());
 
+const kindLabel = (rec, n = 1) => rec.kind === 'video' ? (n > 1 ? `${n} videos` : 'Video') : (n > 1 ? `${n} MP3s` : 'Audio');
+const sizeLabel = (bytes) => `${(bytes / 1e6).toFixed(1)} MB`;
+
+/** The finished screen, for one file or a set of chapter files. `note` says why it stopped early. */
+function showDownloadDone(recs, note) {
+  dl.result = recs;
+  const video = recs[0].kind === 'video';
+  const many = recs.length > 1;
+  $('#dl-progress').hidden = true;
+  $('#dl-setup').hidden = true;
+  $('#dl-done').hidden = false;
+  $('#dl-done').classList.toggle('compact', many);
+  $('#dl-done-title').textContent = many ? `Your ${kindLabel(recs[0], recs.length)} are ready` : 'Your download is ready';
+  $('#dl-done-info').textContent = `${kindLabel(recs[0], recs.length)} · ${fmtTime(sum(recs.map((r) => r.seconds)))} · ${sizeLabel(sum(recs.map((r) => r.size)))}`;
+  const how = video
+    ? `Tap Save ${many ? 'all ' : ''}to Photos, then choose Save ${many ? 'Videos' : 'Video'}.`
+    : `Tap Save ${many ? 'all ' : ''}to Files, then choose where to keep ${many ? 'them' : 'it'}.`;
+  const kept = many ? 'They’re also kept under Downloads in your library.' : 'It’s also kept under Downloads in your library.';
+  $('#dl-done-hint').textContent = [note, how, many ? 'Tap one below to save just that chapter.' : null, kept].filter(Boolean).join(' ');
+  $('#dl-files').hidden = !many;
+  $('#dl-files').replaceChildren(...(many ? recs.map(fileRow) : []));
+  $('#dl-go').hidden = false;
+  $('#dl-go').disabled = false;
+  $('#dl-go').replaceChildren(iconEl('share', 20), el('span', {}, `Save ${many ? 'all ' : ''}to ${video ? 'Photos' : 'Files'}`));
+  $('#dl-cancel').hidden = true;
+}
+
+/** One chapter file in a list: tap to save just that one. */
+function fileRow(rec) {
+  const row = el('li', { class: 'book' },
+    el('div', { class: 'book-cover' }, iconEl(rec.kind === 'video' ? 'video' : 'audio')),
+    el('div', { class: 'book-info' },
+      el('div', { class: 'book-title' }, rec.part ? `${rec.part}. ${rec.partTitle}` : rec.title),
+      el('div', { class: 'book-sub' }, `${fmtTime(rec.seconds)} · ${sizeLabel(rec.size)}`)),
+    el('span', { class: 'icon-btn', 'aria-hidden': 'true' }, iconEl('share')));
+  row.setAttribute('role', 'button');
+  row.setAttribute('aria-label', `Save ${rec.partTitle || rec.title}`);
+  row.addEventListener('click', () => saveDownloads([rec]));
+  return row;
+}
+
 function fileName(rec) {
   return `${rec.title.replace(/[^\p{L}\p{N} .,()'_-]+/gu, ' - ').replace(/\s+/g, ' ').replace(/( - )+/g, ' - ').trim().slice(0, 80)}.${rec.ext}`;
 }
 
-async function saveDownload(rec) {
-  const r = await exporter.saveFile(rec.blob, fileName(rec), rec.mime);
+/** Opens the share sheet for these files (all at once), or downloads them. */
+async function saveDownloads(recs) {
+  const r = await exporter.saveFiles(recs.map((rec) => ({ blob: rec.blob, name: fileName(rec), mime: rec.mime })));
   if (r === 'downloaded') toast('Saved to your Downloads folder.');
+  else if (r === 'failed') toast(`This phone couldn’t save all ${recs.length} at once. Save them one at a time instead: tap each chapter in the list.`);
 }
 
 async function renderDownloads() {
   let list = [];
   try { list = (await db.all('downloads')).sort((a, b) => b.created - a.created); } catch {}
+  // Chapter files made together show as one row.
+  const groups = [];
+  const sets = new Map();
+  for (const rec of list) {
+    if (!rec.set) { groups.push([rec]); continue; }
+    if (!sets.has(rec.set)) { sets.set(rec.set, []); groups.push(sets.get(rec.set)); }
+    sets.get(rec.set).push(rec);
+  }
+  for (const g of groups) g.sort((a, b) => (a.part || 0) - (b.part || 0));
   $('#downloads-section').hidden = !list.length;
-  $('#download-list').replaceChildren(...list.map((rec) => {
-    const more = el('button', { class: 'icon-btn', 'aria-label': 'More' }, iconEl('more'));
-    more.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      const v = await sheet({
-        title: rec.title,
-        items: [
-          { label: rec.kind === 'video' ? 'Save to Photos' : 'Save to Files', value: 'save' },
-          { label: 'Delete', value: 'delete', danger: true },
-        ],
-      });
-      if (v === 'save') saveDownload(rec);
-      else if (v === 'delete') { await db.del('downloads', rec.id); renderDownloads(); }
+  $('#download-list').replaceChildren(...groups.map(downloadRow));
+}
+
+function downloadRow(recs) {
+  const first = recs[0];
+  const many = !!first.set;
+  const where = first.kind === 'video' ? 'Photos' : 'Files';
+  const date = new Date(first.created).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const count = !many ? kindLabel(first)
+    : recs.length < first.setSize ? `${recs.length} of ${kindLabel(first, first.setSize)}` : kindLabel(first, recs.length);
+  const more = el('button', { class: 'icon-btn', 'aria-label': 'More' }, iconEl('more'));
+  more.addEventListener('click', async (e) => {
+    e.stopPropagation();
+    const v = await sheet({
+      title: many ? first.setTitle : first.title,
+      items: [
+        { label: many ? `Save all ${recs.length} to ${where}` : `Save to ${where}`, value: 'save' },
+        many ? { label: 'Save one chapter…', value: 'one' } : null,
+        { label: many ? `Delete all ${recs.length}` : 'Delete', value: 'delete', danger: true },
+      ],
     });
-    const date = new Date(rec.created).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
-    const row = el('li', { class: 'book' },
-      el('div', { class: 'book-cover' }, iconEl(rec.kind === 'video' ? 'video' : 'audio')),
-      el('div', { class: 'book-info' },
-        el('div', { class: 'book-title' }, rec.title),
-        el('div', { class: 'book-sub' }, `${rec.kind === 'video' ? 'Video' : 'Audio'} · ${fmtTime(rec.seconds)} · ${(rec.size / 1e6).toFixed(1)} MB · ${date}`)),
-      more);
-    row.addEventListener('click', () => saveDownload(rec));
-    return row;
-  }));
+    if (v === 'save') saveDownloads(recs);
+    else if (v === 'one') {
+      const rec = await sheet({
+        title: first.setTitle,
+        items: recs.map((r) => ({ label: `${r.part}. ${r.partTitle}`, sub: `${fmtTime(r.seconds)} · ${sizeLabel(r.size)}`, value: r })),
+      });
+      if (rec) saveDownloads([rec]);
+    } else if (v === 'delete') {
+      for (const r of recs) await db.del('downloads', r.id);
+      renderDownloads();
+    }
+  });
+  const row = el('li', { class: 'book' },
+    el('div', { class: 'book-cover' }, iconEl(first.kind === 'video' ? 'video' : 'audio')),
+    el('div', { class: 'book-info' },
+      el('div', { class: 'book-title' }, many ? first.setTitle : first.title),
+      el('div', { class: 'book-sub' }, `${count} · ${fmtTime(sum(recs.map((r) => r.seconds)))} · ${sizeLabel(sum(recs.map((r) => r.size)))} · ${date}`)),
+    more);
+  row.addEventListener('click', () => saveDownloads(recs));
+  return row;
 }
 
 $('#download-btn').addEventListener('click', openDownload);

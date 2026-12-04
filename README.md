@@ -35,6 +35,7 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 - **Downloads:** tap the download button at the top of a book. You choose:
   - **What to include:** this page, this chapter, the chapters you picked, a page range, or the whole book.
   - **Format:** a **video** (the text, with each sentence highlighted as it's read; it saves to Photos through the share sheet's **Save Video**) or **audio only** (MP3; it saves to Files).
+  - **Files:** when what you include covers more than one chapter, make **one file** or **one file per chapter**. Chapter files are numbered in reading order and saved all at once (**Save Videos** in the share sheet), or tap one to save just that chapter. If you stop partway, the chapters already made are kept.
   - **Speed:** the reading speed for the download.
 
   Before you start, it shows the length, how long it will take to make, and the file size. Finished downloads stay under **Downloads** in the library, so you can save them again.

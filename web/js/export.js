@@ -165,7 +165,7 @@ export function estimate({ chars, sentences, speed, format, charsPerSecond, make
 /**
  * Makes a download.
  * pages: [{index, content}] (content from pageContent), or a function to load them lazily.
- * Returns {blob, ext, mime}.
+ * Returns {blob, ext, mime, seconds}.
  */
 export async function make({ tts, title, chapterOf, pages, speed, format, onProgress, onSpeed, signal, unlocked }) {
   const c = await capabilities();
@@ -217,7 +217,7 @@ export async function make({ tts, title, chapterOf, pages, speed, format, onProg
       throw err;
     }
     if (!mp3) throw new Error('There’s no text to read in what you picked.');
-    return { blob: await mp3.finish(), ext: 'mp3', mime: 'audio/mpeg' };
+    return { blob: await mp3.finish(), ext: 'mp3', mime: 'audio/mpeg', seconds: mp3.seconds };
   }
 
   const canvas = document.createElement('canvas');
@@ -325,7 +325,7 @@ async function makeFast({ c, canvas, ctx, state, setPage, speakAll, check }) {
     closeEncoders();
   }
   muxer.finalize();
-  return { blob: new Blob([muxer.target.buffer], { type: 'video/mp4' }), ext: 'mp4', mime: 'video/mp4' };
+  return { blob: new Blob([muxer.target.buffer], { type: 'video/mp4' }), ext: 'mp4', mime: 'video/mp4', seconds: t };
 }
 
 function resample(pcm, from, to) {
@@ -408,25 +408,38 @@ async function makeRealtime({ c, canvas, ctx, state, setPage, speakAll, check, o
     actx.close();
   }
   const type = c.record.split(';')[0];
-  return { blob: new Blob(parts, { type }), ext: type === 'video/mp4' ? 'mp4' : 'webm', mime: type };
+  return { blob: new Blob(parts, { type }), ext: type === 'video/mp4' ? 'mp4' : 'webm', mime: type, seconds: mp3.seconds };
 }
 
-/** Opens the share sheet ("Save Video" / "Save to Files"), or downloads the file where sharing isn't available. */
-export async function saveFile(blob, name, mime) {
-  const file = new File([blob], name, { type: mime });
-  if (navigator.canShare?.({ files: [file] })) {
+/**
+ * Opens the share sheet for one or more files ("Save Video" / "Save N Videos" / "Save to Files"), or
+ * downloads them where sharing isn't available. items: [{blob, name, mime}].
+ * Returns 'shared', 'cancelled', 'downloaded', or 'failed' (several files couldn't be shared at once).
+ */
+export async function saveFiles(items) {
+  const files = items.map((x) => new File([x.blob], x.name, { type: x.mime }));
+  if (navigator.canShare?.({ files })) {
     try {
-      // Only the file: sharing extra items alongside it can hide "Save Video" on iPhone.
-      await navigator.share({ files: [file] });
+      // Only the files: sharing extra items alongside them can hide "Save Video" on iPhone.
+      await navigator.share({ files });
       return 'shared';
     } catch (err) {
       if (err.name === 'AbortError') return 'cancelled';
+      if (files.length > 1) return 'failed'; // e.g. too much at once; they can be saved one at a time
     }
+  } else if (files.length > 1 && navigator.canShare?.({ files: files.slice(0, 1) })) {
+    return 'failed'; // this phone shares files, just not this many together
   }
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url; a.download = name;
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  for (const f of files) {
+    const url = URL.createObjectURL(f);
+    const a = document.createElement('a');
+    a.href = url; a.download = f.name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    if (files.length > 1) await new Promise((r) => setTimeout(r, 400)); // browsers drop downloads started too close together
+  }
   return 'downloaded';
 }
+
+/** One file: see saveFiles. */
+export const saveFile = (blob, name, mime) => saveFiles([{ blob, name, mime }]);
