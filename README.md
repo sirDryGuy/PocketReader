@@ -23,6 +23,12 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 2. Tap the **Share** button, then **Add to Home Screen**.
 3. Open Pocket Reader from the Home Screen icon. It runs full screen and works offline after the first use.
 
+### Updating
+
+The app checks for a new version when you open it (and about once an hour while it's open). When there is one, an **Update available** banner shows at the top of the library. Tap it, then **Update now**: the new version downloads, the app restarts, and it says what's new. Your books, audio, music and reading places are kept. You can also check yourself under **⋯ › Check for updates** in the library. The version you have is shown in the library's bottom corner.
+
+A new version reaches the app once it's merged into `main` and the publish run has finished. Each release bumps `APP_VERSION` and writes a line about it in `APP_NOTES` (`web/js/version.js`).
+
 ### What it does
 
 - **Open PDF:** pick a PDF from Files. If a page has no text layer (a scanned PDF), it's read with OCR.
@@ -41,12 +47,17 @@ Address: **https://sirdryguy.github.io/PocketReader/**
   Before you start, it shows the length, how long it will take to make, and the file size. Finished downloads stay under **Downloads** in the library, so you can save them again.
   - Videos are made much faster than real time where the browser can encode video directly (WebCodecs). Otherwise the video is recorded in real time, and the estimate says so.
 - **Reading:** the sentence being read is highlighted, and you can tap any sentence to jump there. Speed runs from 0.75× to 3×. There's a sleep timer, a "stop after page" option, and an estimate of the time left. Each book remembers its place.
+- **Background music:** tap the headphones at the top of a book (or **⋯ › Background music…**) and pick **Lofi**, **Jazz** or **Study**. Calm music then plays quietly under the voice whenever the book is being read, and it keeps going with the screen locked.
+  - The songs are composed and played on the phone, so there's always a new one (endless hours, never the same song twice) and nothing to download. Each is about 3 minutes; the first one takes a moment to make.
+  - **Volume…** sets how loud the music is next to the voice: Quiet, Medium or Louder. (iPhones don't let web apps set an audio volume, so the volume is part of the song. Changing it makes the song again at the new level and picks up at the same spot.) **Skip this song** moves on to the next.
+  - The voice comes first: music is only made while enough of the book's audio is ready. The last 8 songs of each style are kept, to play again if a new one can't be made in time.
+  - If the phone pauses the reading the moment the music starts (some phones won't play two sounds at once), the music turns itself off and reading carries on.
 - **Voices:** pick from about ten English voices (US and UK) under **⋯ › Voice**. The **iPhone voice** option uses Apple's built-in voices with no download, but iOS stops it when the screen locks.
 
 ### Good to know
 
 - Books, scans and audio are stored only on your phone, in the browser's storage. The Home Screen app and a Safari tab each have **separate** storage.
-- Audio for pages you've already heard is deleted automatically to save space. **⋯ › Delete all saved audio** in the library clears the rest.
+- Audio for pages you've already heard is deleted automatically to save space. **⋯ › Delete all saved audio** in the library clears the rest, including saved music.
 - If audio ever stops while the phone is locked, it's usually because it caught up with the audio that was ready. Use **Get ready to listen** before locking.
 
 ### Files (web)
@@ -57,16 +68,19 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 | `web/js/tts-worker.js` | Piper neural voice (ONNX Runtime + espeak-ng phonemizer) running in a background worker |
 | `web/js/chapters.js` | Finding chapters (bookmarks or headings) and which pages belong to the chosen chapters |
 | `web/js/export.js` | Downloads: highlighted-text video (H.264 + AAC MP4, or real-time recording) and MP3 audio, with estimates |
-| `web/js/voice-engine.js`, `web/js/encode-worker.js` | Voice worker wrapper and MP3 encoding in the background |
+| `web/js/voice-engine.js`, `web/js/encode-worker.js` | Voice worker wrapper and MP3 encoding (mono or stereo) in the background |
+| `web/js/music-gen.js` | Background music: composes lofi, jazz and study songs (chords, bass, drums, melody) and plays them through synth voices and reverb with Web Audio, a few bars at a time |
+| `web/js/music.js` | Background music player: makes songs ahead, saves them as MP3s, plays them on their own audio element alongside the voice, volume levels |
 | `web/js/icons.js` | The app's line icons |
-| `web/js/version.js` | The version number shown in the library's corner (bump it with each release) |
+| `web/js/version.js` | The version number shown in the library's corner and a line on what's new; the app reads it from the website to offer updates (bump it with each release) |
+| `web/js/update.js` | Updating from inside the app: checks the website's version, downloads every app file fresh, then restarts |
 | `web/js/text.js` | Reading order for two-column pages, drops page numbers and headers, paragraphs, sentence splitting |
 | `web/js/pdfdoc.js` | PDF text and page rendering (pdf.js); skips running headers and footers that repeat on nearby pages (e.g. "Free eBooks at Planet eBook.com") |
 | `web/js/ocr.js` | Text recognition (Tesseract) |
 | `web/js/imaging.js` | Page detection, straightening and shadow cleanup for scans |
 | `web/js/books.js`, `web/js/db.js` | Library and on-phone storage (IndexedDB) |
 | `web/js/app.js`, `web/index.html`, `web/css/app.css` | Screens |
-| `web/sw.js` | Offline support |
+| `web/sw.js` | Offline support (app files are checked with the website each time, so updates aren't hidden by old cached copies) |
 | `web/vendor/` | Copies of pdf.js, Tesseract, ONNX Runtime Web, the Piper phonemizer, an MP3 encoder (lamejs) and an MP4 muxer, so the app doesn't depend on other websites (voices still download from Hugging Face) |
 
 ---

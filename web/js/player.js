@@ -60,6 +60,7 @@ export class Reader extends EventTarget {
           this.current && this.audio.getAttribute('src') === this.current.url) {
         this.playing = false;
         this.emit();
+        this.emit('interrupted');
       }
     });
     this.audio.addEventListener('play', () => {
@@ -305,10 +306,19 @@ export class Reader extends EventTarget {
     const t = seg.starts[sentence - seg.from] ?? 0;
     this.switching = true;
     const seek = () => { try { if (Math.abs(this.audio.currentTime - t) > 0.05) this.audio.currentTime = t; } catch {} };
+    this.pendingSeek = false;
     if (this.audio.getAttribute('src') !== seg.url) {
       this.audio.src = seg.url;
-      // Safari ignores seeking before the file's length is known.
-      if (t > 0) this.audio.addEventListener('loadedmetadata', seek, { once: true });
+      if (t > 0) {
+        // Safari ignores seeking before the file's length is known. Until then the audio reports the
+        // start of the file, which must not be taken (or saved) as the listener's place.
+        this.pendingSeek = true;
+        this.audio.addEventListener('loadedmetadata', () => {
+          if (this.audio.getAttribute('src') !== seg.url) return; // another segment took over meanwhile
+          seek();
+          this.pendingSeek = false;
+        }, { once: true });
+      }
     } else seek();
     this.audio.defaultPlaybackRate = this.rate;
     this.audio.playbackRate = this.rate;
@@ -329,7 +339,7 @@ export class Reader extends EventTarget {
     const seg = this.current;
     // After a tap, skip or page change the old audio may still report its position until the new
     // spot starts; that must not move the reader back.
-    if (!seg || !this.playing || this.mode() !== 'neural' || this.playGen !== this.gen) return;
+    if (!seg || !this.playing || this.mode() !== 'neural' || this.playGen !== this.gen || this.pendingSeek) return;
     const t = this.audio.currentTime;
     let i = 0;
     while (i + 1 < seg.starts.length && seg.starts[i + 1] <= t + 0.03) i++;
@@ -337,7 +347,7 @@ export class Reader extends EventTarget {
     if (s !== this.sentence || seg.page !== this.page) {
       this.setPos(seg.page, s);
       this.updatePositionState();
-      if (Date.now() - (this.lastSave || 0) > 4000) { this.lastSave = Date.now(); this.savePosition(); }
+      this.savePosition(); // every sentence, so nothing is lost if the phone closes the app
     }
   }
 
@@ -772,7 +782,7 @@ export class Reader extends EventTarget {
       if (gen !== this.gen || !this.playing) return;
       this.sentence++;
       if (this.sentence < c.sentences.length) this.emit();
-      if (Date.now() - (this.lastSave || 0) > 4000) { this.lastSave = Date.now(); this.savePosition(); }
+      this.savePosition(); // every sentence, so nothing is lost if the phone closes the app
       this.speakSystem(gen);
     };
     u.onerror = (e) => { if (gen === this.gen && e.error !== 'interrupted' && e.error !== 'canceled') this.pause(); };

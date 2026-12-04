@@ -9,7 +9,9 @@ import { icon, iconEl, hydrateIcons } from './icons.js';
 import { fmtTime } from './voice-engine.js';
 import * as exporter from './export.js';
 import { pageContent } from './text.js';
-import { APP_VERSION } from './version.js';
+import { APP_VERSION, APP_NOTES } from './version.js';
+import { checkForUpdate, downloadUpdate, justUpdatedFrom } from './update.js';
+import { Music, STYLES, LEVELS, clearMusic } from './music.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {
@@ -25,6 +27,8 @@ const el = (tag, attrs = {}, ...kids) => {
 
 const reader = new Reader();
 window.pocketReader = reader; // handy for debugging from the console
+const music = new Music();
+window.pocketMusic = music;
 let fontSize = Number(localStorage.getItem('pr-font') || 19);
 document.documentElement.style.setProperty('--font-size', fontSize + 'px');
 
@@ -165,18 +169,79 @@ $('#lib-menu-btn').addEventListener('click', async () => {
     text: used,
     items: [
       ...voices.map((id) => ({ label: `Remove voice: ${voiceById(id).label}`, value: 'rm:' + id, danger: true })),
-      { label: 'Delete all saved audio', sub: 'Audio is made again when you listen.', value: 'audio' },
+      { label: 'Check for updates', sub: `You have version ${APP_VERSION}`, value: 'update' },
+      { label: 'Delete all saved audio', sub: 'Audio and music are made again when you listen.', value: 'audio' },
       { label: 'Show the welcome guide', value: 'welcome' },
     ],
   });
   if (!choice) return;
-  if (choice.startsWith('rm:')) { await removeVoice(choice.slice(3)); toast('Voice removed.'); }
-  else if (choice === 'audio') { await reader.clearAudio(); toast('Saved audio deleted.'); }
+  if (choice === 'update') updateMenu();
+  else if (choice.startsWith('rm:')) { await removeVoice(choice.slice(3)); toast('Voice removed.'); }
+  else if (choice === 'audio') { await reader.clearAudio(); await clearMusic().catch(() => {}); toast('Saved audio deleted.'); }
   else if (choice === 'welcome') {
     await books.addWelcome();
     renderLibrary();
   }
 });
+
+// ---------------- Updates ----------------
+
+let latestUpdate = null; // what the last check found
+let lastUpdateCheck = 0;
+
+function showUpdate(info) {
+  latestUpdate = info;
+  $('#update-banner').hidden = !info?.newer;
+  if (info?.newer) $('#update-text').textContent = `Version ${info.latest} is ready (you have ${info.current}). Tap to update.`;
+}
+$('#update-banner').addEventListener('click', () => updateMenu(latestUpdate));
+
+/** Checks the website for a newer version (unless `info` is already known) and offers to update. */
+async function updateMenu(info) {
+  if (!info?.newer) {
+    busy('Checking for updates…');
+    try {
+      info = await checkForUpdate();
+      lastUpdateCheck = Date.now();
+    } catch (e) {
+      busy(null);
+      return toast(navigator.onLine === false ? 'You’re offline. Connect to the internet to check for updates.' : `Couldn’t check for updates. ${e.message}`);
+    }
+    busy(null);
+    showUpdate(info);
+  }
+  if (!info.newer) return toast(`You have the latest version (${info.current}).`);
+  const v = await sheet({
+    title: `Update to version ${info.latest}?`,
+    text: `You have version ${info.current}.${info.notes ? ` What’s new: ${info.notes}` : ''} Your books, audio and reading places are kept.`,
+    items: [{ label: 'Update now', sub: 'Takes a few seconds, then the app restarts', value: 'go' }],
+    closeLabel: 'Later',
+  });
+  if (v === 'go') installUpdate();
+}
+
+async function installUpdate() {
+  if (reader.playing) reader.pause();
+  music.pause();
+  reader.savePosition();
+  busy('Downloading the update…');
+  try {
+    await downloadUpdate((f) => busy(`Downloading the update… ${Math.round(f * 100)}%`));
+  } catch (e) {
+    busy(null);
+    return toast(`The update didn’t finish downloading, so nothing changed. ${e.message} Try again later.`);
+  }
+  busy('Restarting…');
+  location.reload();
+}
+
+/** A quiet check now and then; if there's an update, the library shows a banner. */
+async function autoCheckUpdate() {
+  if (Date.now() - lastUpdateCheck < 60 * 60 * 1000 || navigator.onLine === false) return;
+  lastUpdateCheck = Date.now();
+  try { showUpdate(await checkForUpdate()); } catch {}
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) autoCheckUpdate(); });
 
 // ---------------- Reader ----------------
 
@@ -186,9 +251,17 @@ let lastUserScroll = 0;
 $('#page-scroll').addEventListener('touchmove', () => { lastUserScroll = Date.now(); }, { passive: true });
 $('#page-scroll').addEventListener('wheel', () => { lastUserScroll = Date.now(); }, { passive: true });
 
+// The book that was open, so the app can go straight back to it after the phone closes it.
+const LAST_BOOK = 'pr-last-book';
+const lastBook = {
+  get() { try { return localStorage.getItem(LAST_BOOK); } catch { return null; } },
+  set(id) { try { if (id) localStorage.setItem(LAST_BOOK, id); else localStorage.removeItem(LAST_BOOK); } catch {} },
+};
+
 async function openBook(id) {
   const b = await books.getBook(id);
-  if (!b) return;
+  if (!b) { if (lastBook.get() === id) lastBook.set(null); return; }
+  lastBook.set(id);
   show('reader');
   $('#book-title').textContent = b.title;
   showingImage = false;
@@ -199,6 +272,7 @@ async function openBook(id) {
 }
 
 $('#back-btn').addEventListener('click', () => {
+  lastBook.set(null); // went back on purpose: start in the library next time
   reader.close();
   show('library');
   renderLibrary();
@@ -320,6 +394,59 @@ reader.addEventListener('page', () => renderReader(true));
 reader.addEventListener('ready', renderStatus);
 reader.addEventListener('tick', () => renderReader(false));
 
+// ---------------- Background music ----------------
+
+/** Music plays while the book is being read. */
+function syncMusic() {
+  if (reader.playing && music.on) music.play();
+  else if (!reader.playing) music.pause();
+  $('#music-btn').classList.toggle('on', music.on);
+}
+reader.addEventListener('change', syncMusic);
+// The voice comes first: music isn't made while the reading is about to run out of audio (and only
+// with plenty ready when nobody is waiting for the music).
+music.shouldWait = (urgent) => reader.waiting || reader.buildTarget > 0 ||
+  (reader.pumping && (reader.readySecs ?? 0) < (urgent ? 10 : 45));
+
+// If the phone stops the reading as soon as the music starts, the two can't play together here:
+// turn the music off and carry on reading.
+reader.addEventListener('interrupted', () => {
+  if (!music.on || !music.startedAt || Date.now() - music.startedAt > 3000) return;
+  music.setStyle('off');
+  syncMusic();
+  reader.play();
+  toast('Music turned off: this phone paused the reading when the music started.');
+});
+
+async function musicMenu() {
+  const v = await sheet({
+    title: 'Background music',
+    text: 'Calm music plays quietly under the voice while the book is read. Each song is made on your phone, so it never repeats and needs no internet.',
+    items: [
+      { label: 'Off', value: 'off', check: !music.on },
+      ...Object.entries(STYLES).map(([k, s]) => ({ label: s.label, sub: s.sub, value: k, check: music.style === k })),
+      music.on ? { label: 'Volume…', sub: `${LEVELS[music.level].label} (next to the voice)`, value: 'level' } : null,
+      music.on && music.title ? { label: 'Skip this song', sub: `Playing: ${music.title}`, value: 'skip' } : null,
+    ],
+    closeLabel: 'Done',
+  });
+  if (!v) return;
+  music.unlock(); // still during the tap
+  if (v === 'level') {
+    const l = await sheet({
+      title: 'Music volume',
+      text: 'How loud the music is next to the voice. The phone’s volume buttons change both.',
+      items: Object.entries(LEVELS).map(([k, x]) => ({ label: x.label, value: k, check: music.level === k })),
+    });
+    if (l) music.setLevel(l);
+  } else if (v === 'skip') music.next();
+  else music.setStyle(v);
+  syncMusic();
+}
+$('#music-btn').addEventListener('click', musicMenu);
+music.addEventListener('change', () => $('#music-btn').classList.toggle('on', music.on));
+$('#music-btn').classList.toggle('on', music.on);
+
 $('#play-btn').addEventListener('click', onPlayTap);
 
 /**
@@ -329,6 +456,7 @@ $('#play-btn').addEventListener('click', onPlayTap);
 async function onPlayTap() {
   if (reader.playing) return reader.pause();
   if (reader.buildTarget) return reader.cancelPrepare();
+  if (music.on) music.unlock(); // must happen during the tap
   if (reader.mode() !== 'neural') return reader.play();
   reader.unlockAudio(); // must happen during the tap
   const plan = await reader.headStartPlan();
@@ -393,19 +521,23 @@ $('#reader-menu-btn').addEventListener('click', async () => {
       { label: 'Add a chapter here', sub: `Starts a chapter at page ${reader.page + 1}`, value: 'addch' },
       neural ? { label: 'Get ready to listen…', sub: 'Make audio ahead so it plays with the screen locked', value: 'prepare' } : null,
       { label: 'Voice…', sub: neural ? voiceById(reader.voiceId)?.label : 'iPhone voice', value: 'voice' },
+      { label: 'Background music…', sub: music.on ? `${STYLES[music.style].label} · ${LEVELS[music.level].label}` : 'Off', value: 'music' },
       { label: 'Go to page…', value: 'goto' },
       { label: b.stopAfterPage ? `Stop after page ${b.stopAfterPage}…` : 'Stop after page…', value: 'stop' },
       { label: showingImage ? 'Show text' : 'Show page picture', value: 'image' },
       { label: 'Download…', sub: 'Save a video or audio of the reading', value: 'download' },
       { label: 'Larger text', value: 'bigger' },
+      latestUpdate?.newer ? { label: `Update to version ${latestUpdate.latest}…`, sub: `You have ${APP_VERSION}`, value: 'update' } : null,
       { label: 'Smaller text', value: 'smaller' },
     ].filter(Boolean),
   });
   if (v === 'download') openDownload();
+  else if (v === 'update') updateMenu(latestUpdate);
   else if (v === 'chapters') openChapters();
   else if (v === 'addch') addChapterHere();
   else if (v === 'prepare') prepareMenu();
   else if (v === 'voice') voiceMenu();
+  else if (v === 'music') musicMenu();
   else if (v === 'goto') {
     const n = await sheet({ title: `Go to page (1–${b.pageCount})`, input: 'Page number', inputType: 'number', okLabel: 'Go' });
     if (n && Number(n) >= 1) reader.goTo(Math.min(Number(n), b.pageCount) - 1, 0);
@@ -595,6 +727,7 @@ $('#ch-none').addEventListener('click', () => setSelection([]));
 $('#ch-play').addEventListener('click', async () => {
   const b = reader.book;
   if (reader.mode() === 'neural') reader.unlockAudio(); // must happen during the tap
+  if (music.on) music.unlock();
   const rs = ranges(b).filter((r) => !b.selected || b.selected.includes(r.index));
   const cur = chapterAt(b, reader.page);
   const inside = !rs.length || rs.some((r) => r.index === cur);
@@ -1260,9 +1393,16 @@ async function start() {
   $('#app-version').textContent = `v${APP_VERSION}`;
   await books.ensureWelcome();
   await renderLibrary();
-  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  // Pick up where you left off: reopen the book that was open when the app was last closed.
+  const last = lastBook.get();
+  if (last) await openBook(last);
+  if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
+  const from = justUpdatedFrom();
+  if (from) toast(`Updated to version ${APP_VERSION}. ${APP_NOTES}`);
+  setTimeout(autoCheckUpdate, 3000);
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) reader.savePosition(); });
+window.addEventListener('pagehide', () => reader.savePosition());
 start();

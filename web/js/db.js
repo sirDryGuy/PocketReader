@@ -6,10 +6,11 @@
 //  audio   key `${voice}:${bookId}:${page}` (a page's audio from its first sentence) or
 //          `${voice}:${bookId}:${page}:${from}` (a piece starting later) → {blob (MP3), from, to, starts, duration, created}
 //  downloads {id, title, kind:'video'|'audio', blob, ext, mime, seconds, created}
+//  music   key `${style}:${level}:${seed}` → {blob (MP3), title, style, level, seed, duration, created}
 
 const DB_NAME = 'pocketreader';
-const DB_VERSION = 2;
-const STORES = ['books', 'files', 'images', 'texts', 'audio', 'downloads'];
+const DB_VERSION = 3;
+const STORES = ['books', 'files', 'images', 'texts', 'audio', 'downloads', 'music'];
 let dbp = null;
 
 function open() {
