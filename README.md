@@ -61,7 +61,7 @@ Address: **https://sirdryguy.github.io/PocketReader/**
 | `web/js/icons.js` | The app's line icons |
 | `web/js/version.js` | The version number shown in the library's corner (bump it with each release) |
 | `web/js/text.js` | Reading order for two-column pages, drops page numbers and headers, paragraphs, sentence splitting |
-| `web/js/pdfdoc.js` | PDF text and page rendering (pdf.js) |
+| `web/js/pdfdoc.js` | PDF text and page rendering (pdf.js); skips running headers and footers that repeat on nearby pages (e.g. "Free eBooks at Planet eBook.com") |
 | `web/js/ocr.js` | Text recognition (Tesseract) |
 | `web/js/imaging.js` | Page detection, straightening and shadow cleanup for scans |
 | `web/js/books.js`, `web/js/db.js` | Library and on-phone storage (IndexedDB) |
