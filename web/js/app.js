@@ -357,7 +357,7 @@ function renderReader(forcePage) {
   const want = active ? 'pause' : 'play';
   if ($('#play-btn').dataset.state !== want) { $('#play-btn').innerHTML = icon(want, 32); $('#play-btn').dataset.state = want; }
   $('#play-btn').setAttribute('aria-label', active ? 'Pause' : 'Play');
-  $('#play-btn').classList.toggle('busy', (reader.playing && reader.waiting) || !!reader.buildTarget);
+  $('#play-btn').classList.toggle('making', (reader.playing && reader.waiting) || !!reader.buildTarget);
   $('#speed-btn').textContent = speedLabel(reader.rate);
   const sleepOn = reader.sleepEnd || reader.sleepAtPageEnd || reader.sleepAtChapterEnd;
   $('#sleep-btn').classList.toggle('on', !!sleepOn);

@@ -165,11 +165,15 @@ input[type=range] { width: 100%; accent-color: var(--accent); margin: 6px 0 8px;
   background: var(--accent); color: #fff; box-shadow: var(--shadow);
 }
 .play:active { transform: scale(.96); }
-.play.busy::after {
-  content: ''; position: absolute; width: 80px; height: 80px; border-radius: 50%;
-  border: 3px solid transparent; border-top-color: var(--accent); animation: spin 1s linear infinite;
-}
 .play { position: relative; }
+/* The spinning ring while audio is being made. The class is 'making', not 'busy': '.busy' is the
+   full-screen overlay (position: fixed), which pinned the button to the screen's top-left corner.
+   The ring has exact insets rather than relying on grid alignment, which browsers differ on. */
+.play.making::after {
+  content: ''; position: absolute; inset: -7px; box-sizing: border-box; border-radius: 50%;
+  border: 3px solid transparent; border-top-color: var(--accent); animation: spin 1s linear infinite;
+  pointer-events: none;
+}
 .pill {
   min-width: 56px; height: 36px; padding: 0 14px; border-radius: 18px;
   background: var(--surface); border: 1px solid var(--line); font-size: 15px; font-weight: 600;
