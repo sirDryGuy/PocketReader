@@ -22,7 +22,8 @@ export async function checkForUpdate() {
   const text = await res.text();
   const latest = text.match(/APP_VERSION\s*=\s*['"]([\d.]+)['"]/)?.[1];
   if (!latest) throw new Error('Couldn’t read the latest version number.');
-  const notes = text.match(/APP_NOTES\s*=\s*(['"`])([\s\S]*?)\1/)?.[2] || '';
+  const raw = text.match(/APP_NOTES\s*=\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/)?.[2] || '';
+  const notes = raw.replace(/\\(.)/g, '$1'); // escaped quotes, e.g. don\'t
   return { current: APP_VERSION, latest, notes, newer: compareVersions(latest, APP_VERSION) > 0 };
 }
 
