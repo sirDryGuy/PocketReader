@@ -438,3 +438,12 @@ input[type=range] { width: 100%; accent-color: var(--accent); margin: 6px 0 8px;
   #car-back { grid-column: 1; grid-row: 1; } #car-prev-ch { grid-column: 1; grid-row: 2; }
   #car-ahead { grid-column: 3; grid-row: 1; } #car-next-ch { grid-column: 3; grid-row: 2; }
 }
+
+/* How much audio is ready ahead: a ring at the top of the reader that fills up as audio is made. */
+.audio-ring svg { display: block; overflow: visible; }
+.ring-track { fill: none; stroke: var(--line); stroke-width: 3; }
+.ring-fill { fill: none; stroke: var(--accent); stroke-width: 3; stroke-linecap: round; transition: stroke-dasharray .4s ease; }
+.audio-ring.empty .ring-fill { stroke-linecap: butt; }
+.audio-ring.making svg { animation: ring-pulse 1.6s ease-in-out infinite; }
+@keyframes ring-pulse { 50% { opacity: .55; } }
+@media (prefers-reduced-motion: reduce) { .audio-ring.making svg { animation: none; } }

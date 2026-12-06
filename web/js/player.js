@@ -211,6 +211,7 @@ export class Reader extends EventTarget {
     this.useRate(r);
     saveSettings({ rate: r });
     if (this.book) { this.book.rate = r; this.savePosition(); }
+    if (!this.pumping) this.refreshReady().catch(() => {});
   }
 
   useRate(r) {
@@ -231,6 +232,7 @@ export class Reader extends EventTarget {
     if (this.book) { this.book.voiceId = id; this.savePosition(); }
     this.emit();
     if (wasPlaying) this.play();
+    else this.refreshReady().catch(() => {});
   }
 
   useVoice(id) {
@@ -630,6 +632,23 @@ export class Reader extends EventTarget {
 
   stopPage() { return this.book?.stopAfterPage ?? null; }
 
+  /** Seconds of audio (at normal speed) the app tries to have ready ahead right now. */
+  readyGoal() {
+    return Math.max(this.prepareTarget, this.buildTarget) || AHEAD_PLAYING * this.rate;
+  }
+
+  /** Works out how much audio is ready ahead (e.g. after moving), without making any. */
+  async refreshReady() {
+    if (!this.book || this.mode() !== 'neural') return;
+    const book = this.book, gen = this.gen;
+    const { secs, audio, gap } = await this.readyAhead();
+    if (book !== this.book || gen !== this.gen) return;
+    this.readySecs = secs;
+    this.readyAudio = audio;
+    this.readyToEnd = !gap;
+    this.emit('ready');
+  }
+
   /** Renders audio ahead of the listener until enough is ready. One loop runs at a time. */
   async pump() {
     if (this.mode() !== 'neural') return;
@@ -646,6 +665,7 @@ export class Reader extends EventTarget {
         const target = Math.max(this.prepareTarget, this.buildTarget, this.playing ? AHEAD_PLAYING * this.rate : 0);
         this.readySecs = secs;
         this.readyAudio = audio;
+        this.readyToEnd = !gap;
         this.emit('ready');
         if (this.buildTarget && (!gap || audio >= this.buildTarget)) {
           // Built up enough: start playing by itself.
@@ -694,6 +714,7 @@ export class Reader extends EventTarget {
     } finally {
       this.pumping = false;
       if (this.pumpAgain) { this.pumpAgain = false; this.pump(); }
+      else this.refreshReady().catch(() => {}); // stopped making audio: the place may have moved meanwhile
     }
   }
 
@@ -866,7 +887,11 @@ export class Reader extends EventTarget {
     this.dropSegments();
     const keys = await db.keys('audio');
     for (const k of keys) await db.del('audio', k);
+    this.readySecs = 0;
+    this.readyAudio = 0;
+    this.readyToEnd = false;
     this.emit();
+    this.emit('ready');
   }
 
   // ---------- iPhone (system) voice ----------
