@@ -12,7 +12,7 @@ import { pageText } from './books.js';
 import { pageContent, sentenceText, speakable } from './text.js';
 import { voiceById, SYSTEM_VOICE, DEFAULT_VOICE } from './voices.js';
 import { chapterAt, pageAllowed } from './chapters.js';
-import { TTSWorker, Mp3Stream, MP3_DELAY, silentWavURL, settings, saveSettings } from './voice-engine.js';
+import { TTSWorker, Mp3Stream, MP3_DELAY, silentWavURL, wavURL, settings, saveSettings } from './voice-engine.js';
 
 const SENTENCE_GAP = 0.12;   // seconds of silence after a sentence
 const PARAGRAPH_GAP = 0.45;  // …after a paragraph
@@ -99,6 +99,14 @@ export class Reader extends EventTarget {
     this.dropSegments();
     this.sleepAtPageEnd = false;
     this.sleepAtChapterEnd = false;
+    this.cancelSleep();
+    // Each book keeps the voice and speed it was last listened to with (others use the last ones chosen).
+    const s = settings();
+    let voice = book.voiceId || s.voice || DEFAULT_VOICE;
+    if (voice !== SYSTEM_VOICE && !voiceById(voice)) voice = DEFAULT_VOICE;
+    if (voice !== this.voiceId) this.useVoice(voice);
+    const rate = book.rate || s.rate || 1;
+    if (rate !== this.rate) this.useRate(rate);
     book.opened = Date.now();
     db.put('books', book);
     this.pruneAudio();
@@ -197,9 +205,15 @@ export class Reader extends EventTarget {
 
   // ---------- Controls ----------
 
+  /** Changes the speed (for this book, and for books opened for the first time). */
   setRate(r) {
-    this.rate = r;
+    this.useRate(r);
     saveSettings({ rate: r });
+    if (this.book) { this.book.rate = r; this.savePosition(); }
+  }
+
+  useRate(r) {
+    this.rate = r;
     this.audio.defaultPlaybackRate = r;
     this.audio.playbackRate = r;
     if (this.mode() === 'system' && this.playing) this.startAt(this.page, this.sentence);
@@ -207,32 +221,103 @@ export class Reader extends EventTarget {
     this.emit();
   }
 
+  /** Changes the voice (for this book, and for books opened for the first time). */
   async setVoice(id) {
     const wasPlaying = this.playing;
     this.stop();
-    this.voiceId = id;
+    this.useVoice(id);
     saveSettings({ voice: id });
+    if (this.book) { this.book.voiceId = id; this.savePosition(); }
+    this.emit();
+    if (wasPlaying) this.play();
+  }
+
+  useVoice(id) {
+    this.voiceId = id;
     this.voiceReady = null;
     this.tts?.terminate();
     this.tts = null;
     this.dropSegments();
-    this.emit();
-    if (wasPlaying) this.play();
   }
 
   setSleep(minutes) {
     this.sleepAtPageEnd = minutes === 'page';
     this.sleepAtChapterEnd = minutes === 'chapter';
     this.sleepEnd = typeof minutes === 'number' ? Date.now() + minutes * 60000 : null;
+    this.sleepFinishing = false;
+    this.setVolume(1);
+    if (minutes && minutes !== 'off') this.startSleepLog();
+    else this.sleepLog = null;
     this.emit();
   }
 
+  /** Adds minutes to the sleep timer (e.g. after a shake). Starts reading again if it just stopped. */
+  extendSleep(minutes) {
+    const base = this.sleepEnd && this.sleepEnd > Date.now() ? this.sleepEnd : Date.now();
+    this.sleepEnd = base + minutes * 60000;
+    this.sleepFinishing = false;
+    this.setVolume(1);
+    if (!this.sleepLog) this.startSleepLog();
+    this.emit();
+  }
+
+  cancelSleep() {
+    this.sleepEnd = null;
+    this.sleepFinishing = false;
+    this.sleepLog = null;
+    this.setVolume(1);
+  }
+
+  startSleepLog() {
+    this.sleepLog = { started: Date.now(), points: [] };
+    this.logSleepPoint();
+  }
+
+  logSleepPoint() {
+    if (!this.sleepLog || !this.book) return;
+    const pts = this.sleepLog.points;
+    const last = pts[pts.length - 1];
+    if (last && Date.now() - last.t < 55000) return;
+    pts.push({ t: Date.now(), page: this.page, sentence: this.sentence });
+    if (pts.length > 200) pts.shift();
+  }
+
+  /** Volume, where the phone lets a web page set it (iPhones don't, so there it stays the same). */
+  setVolume(v) {
+    try { this.audio.volume = Math.max(0, Math.min(1, v)); } catch {}
+  }
+
   checkSleep() {
-    if (this.sleepEnd && Date.now() >= this.sleepEnd) {
-      this.sleepEnd = null;
-      if (this.playing) this.pause();
-      this.emit();
-    } else if (this.sleepEnd) this.emit('tick');
+    if (this.playing) this.logSleepPoint();
+    if (!this.sleepEnd) return;
+    const left = this.sleepEnd - Date.now();
+    // The last half minute fades out (where the volume can be changed).
+    if (this.playing && left < 30000) this.setVolume(0.25 + 0.75 * Math.max(0, left) / 30000);
+    if (left <= 0 && !this.sleepFinishing) {
+      // Stop at the end of the sentence being read, rather than in the middle of a word.
+      this.sleepFinishing = true;
+      this.sleepFinishBy = Date.now() + 20000;
+      if (!this.playing) { this.cancelSleep(); this.emit(); return; } // already paused: nothing to stop
+    } else if (this.sleepFinishing && this.playing && Date.now() > this.sleepFinishBy) this.sleepStopped();
+    if (this.sleepEnd) this.emit('tick');
+  }
+
+  /** The sleep timer has run out: stop, and remember where (so the listener can go back after dozing). */
+  sleepStopped() {
+    const log = this.sleepLog;
+    this.sleepEnd = null;
+    this.sleepFinishing = false;
+    if (this.playing) this.pause();
+    this.setVolume(1);
+    if (this.book && log) {
+      this.logSleepPoint();
+      this.book.sleepStop = { at: Date.now(), started: log.started, points: log.points.slice() };
+      this.savePosition();
+    }
+    this.sleepLog = null;
+    this.sleepStoppedAt = Date.now();
+    this.emit();
+    this.emit('slept');
   }
 
   /** Must be called from a tap: it unlocks audio on iOS. */
@@ -247,6 +332,7 @@ export class Reader extends EventTarget {
 
   pause() {
     this.playing = false;
+    if (!this.sleepEnd) this.setVolume(1);
     if (this.buildTarget) { this.buildTarget = 0; this.releaseWakeLock(); }
     this.waiting = false;
     this.switching = false;
@@ -345,6 +431,13 @@ export class Reader extends EventTarget {
     while (i + 1 < seg.starts.length && seg.starts[i + 1] <= t + 0.03) i++;
     const s = seg.from + i;
     if (s !== this.sentence || seg.page !== this.page) {
+      if (this.sleepFinishing) {
+        // Ends where the sentence ends: the next one isn't read (and is where reading picks up).
+        this.page = seg.page;
+        this.sentence = s;
+        this.sleepStopped();
+        return;
+      }
       this.setPos(seg.page, s);
       this.updatePositionState();
       this.savePosition(); // every sentence, so nothing is lost if the phone closes the app
@@ -356,6 +449,11 @@ export class Reader extends EventTarget {
     if (!seg || !this.playing || this.mode() !== 'neural' || this.playGen !== this.gen) return;
     const gen = this.gen;
     const next = await this.nextPos(seg.page, seg.to);
+    if (this.sleepFinishing && gen === this.gen) {
+      if (next) { this.page = next.page; this.sentence = next.sentence; this.emit('page'); }
+      this.sleepStopped();
+      return;
+    }
     if (gen !== this.gen || !this.playing) return; // the listener moved meanwhile
     if (!next || this.stopsBefore(seg.page, next.page)) {
       this.finishedOrStopped(seg.page, next);
@@ -500,6 +598,13 @@ export class Reader extends EventTarget {
       tts.terminate();
     });
     return ready;
+  }
+
+  /** A short bit of speech in the current voice, as a playable URL (e.g. to try a pronunciation). */
+  async speakSample(text) {
+    await this.ensureVoice();
+    const out = await this.tts.speak(speakable(text));
+    return wavURL(out.pcm, out.sampleRate);
   }
 
   /** Seconds of audio ready from the current position onward, and where the ready audio runs out. */
@@ -781,6 +886,7 @@ export class Reader extends EventTarget {
     u.onend = () => {
       if (gen !== this.gen || !this.playing) return;
       this.sentence++;
+      if (this.sleepFinishing) { this.savePosition(); this.sleepStopped(); return; }
       if (this.sentence < c.sentences.length) this.emit();
       this.savePosition(); // every sentence, so nothing is lost if the phone closes the app
       this.speakSystem(gen);
@@ -792,17 +898,61 @@ export class Reader extends EventTarget {
 
   // ---------- Lock screen ----------
 
+  /**
+   * Lock-screen and headphone buttons. The skip buttons go back/ahead 15 seconds, a sentence or a
+   * chapter (settings: skipMode 'time' | 'sentence' | 'chapter').
+   */
   setupMediaSession() {
     const ms = navigator.mediaSession;
     if (!ms) return;
     const set = (a, f) => { try { ms.setActionHandler(a, f); } catch {} };
     set('play', () => this.play());
     set('pause', () => this.pause());
-    set('seekbackward', (d) => this.skip(-(d?.seekOffset || 15)));
-    set('seekforward', (d) => this.skip(d?.seekOffset || 15));
     set('seekto', (d) => {
       if (this.current && d?.seekTime != null) { this.audio.currentTime = d.seekTime; this.onTime(); this.updatePositionState(); }
     });
+    const mode = this.skipMode();
+    const step = (dir) => (mode === 'chapter' ? this.jumpChapter(dir) : mode === 'sentence' ? this.jumpSentence(dir) : this.skip(dir * 15));
+    // iPhones show either the 15-second buttons or the track buttons; only one pair is set.
+    if (mode === 'time') {
+      set('seekbackward', (d) => this.skip(-(d?.seekOffset || 15)));
+      set('seekforward', (d) => this.skip(d?.seekOffset || 15));
+      set('previoustrack', null);
+      set('nexttrack', null);
+    } else {
+      set('seekbackward', null);
+      set('seekforward', null);
+      set('previoustrack', () => step(-1));
+      set('nexttrack', () => step(1));
+    }
+  }
+
+  skipMode() {
+    const m = settings().skipMode;
+    return ['time', 'sentence', 'chapter'].includes(m) ? m : 'time';
+  }
+
+  setSkipMode(m) {
+    saveSettings({ skipMode: m });
+    this.setupMediaSession();
+    this.emit();
+  }
+
+  /** The next chapter, or back to the start of this one (or the one before, if just started). */
+  async jumpChapter(dir) {
+    const b = this.book;
+    if (!b) return;
+    const list = b.chapters || [];
+    if (!list.length) return this.jumpSentence(dir * 5);
+    const ci = chapterAt(b, this.page);
+    let target;
+    if (dir > 0) target = list.find((c) => c.page > this.page);
+    else {
+      const cur = ci >= 0 ? list[ci] : null;
+      const atStart = cur && cur.page === this.page && this.sentence < 3;
+      target = cur && !atStart ? cur : list[Math.max(0, ci - 1)];
+    }
+    if (target) await this.goTo(target.page, 0);
   }
 
   async skip(seconds) {

@@ -31,7 +31,9 @@ A new version reaches the app once it's merged into `main` and the publish run h
 
 ### What it does
 
-- **Open PDF:** pick a PDF from Files. If a page has no text layer (a scanned PDF), it's read with OCR.
+- **Open file:** pick a PDF, EPUB or plain-text book from Files. If a PDF page has no text layer (a scanned PDF), it's read with OCR. EPUB and Project Gutenberg text books get their chapters from the book itself, and the contents pages, footnote numbers and Gutenberg license text are left out.
+- **Free books:** search thousands of public-domain classics and add one with a tap. Books come from [Standard Ebooks](https://standardebooks.org) (carefully edited, listed first) and [Project Gutenberg](https://www.gutenberg.org) through the Internet Archive.
+- **Article or text:** paste a link to a web article, or paste any text, and it becomes a book. Most news sites don't let other apps read their pages; then the app explains how to copy the article's text in Safari and paste it instead.
 - **Scan pages:** take photos (or pick them from Photos). It finds the page edges, straightens the page and evens out shadows. You can drag the corners, turn the page, or reorder pages. Then the words are recognized on the phone (Tesseract) and saved as a book.
 - **Listening with the screen locked:** a natural neural voice (Piper) runs on the phone. It turns the book into real audio (compressed MP3, so it takes little space) a few pages ahead of you, and that audio plays through the normal media player. So it keeps going with the screen locked, and you get lock-screen and headphone controls (play/pause, skip 15 s).
   - The first time you press play, the voice downloads once (about 60 MB).
@@ -46,13 +48,21 @@ A new version reaches the app once it's merged into `main` and the publish run h
 
   Before you start, it shows the length, how long it will take to make, and the file size. Finished downloads stay under **Downloads** in the library, so you can save them again.
   - Videos are made much faster than real time where the browser can encode video directly (WebCodecs). Otherwise the video is recorded in real time, and the estimate says so.
-- **Reading:** the sentence being read is highlighted, and you can tap any sentence to jump there. Speed runs from 0.75× to 3×. There's a sleep timer, a "stop after page" option, and an estimate of the time left. Each book remembers its place.
+- **Reading:** the sentence being read is highlighted, and you can tap any sentence to jump there. Speed runs from 0.75× to 3×. There's a "stop after page" option and an estimate of the time left. Each book remembers its place, and its own voice and speed.
+- **Bookmarks, highlights and notes:** press and hold a sentence to bookmark it, highlight it, add a note, copy it or read from there. **⋯ › Bookmarks and notes…** lists them; tap one to jump back, or copy them all as text.
+- **Look up a word:** press and hold a word and choose **Look up**. Reading pauses while the meaning shows (from the Free Dictionary, or Wiktionary), and carries on after.
+- **Sleep timer:** stops gently at the end of a sentence (fading out where the phone allows). Shake the phone for 10 more minutes (while the screen is on, or within a few minutes after it stopped). Next time you press play, it offers to go back 5 or 15 minutes, or to when the timer started, in case you dozed off.
+- **Car mode:** **⋯ › Car mode** shows huge buttons (play, 15 seconds back and ahead, previous and next chapter) and keeps the screen on.
+- **Lock-screen and headphone buttons:** choose whether the skip buttons go back and ahead 15 seconds, a sentence, or a chapter (**⋯ › Lock-screen buttons…**).
+- **Listening stats:** minutes today and for each of the last 7 days, your streak, and when you'll finish each book at your pace.
+- **Pronunciation fixes:** when the voice says a word wrong, add how to say it (for example Hermione → Her-my-oh-nee). Only the speech changes, never the book's text. **Hear it** plays it in your voice.
+- **Backup and restore:** **⋯ › Back up my library** in the library makes one file with your books, places, bookmarks, notes, settings and stats; save it in Files or iCloud Drive. **Restore from a backup…** puts it back, on this phone or a new one (audio isn't included; it's made again).
 - **Background music:** tap the headphones at the top of a book (or **⋯ › Background music…**) and pick **Lofi**, **Jazz** or **Study**. Calm music then plays quietly under the voice whenever the book is being read, and it keeps going with the screen locked.
   - The songs are composed and played on the phone, so there's always a new one (endless hours, never the same song twice) and nothing to download. Each is about 3 minutes; the first one takes a moment to make.
   - **Volume…** sets how loud the music is next to the voice: Quiet, Medium or Louder. (iPhones don't let web apps set an audio volume, so the volume is part of the song. Changing it makes the song again at the new level and picks up at the same spot.) **Skip this song** moves on to the next.
   - The voice comes first: music is only made while enough of the book's audio is ready. The last 8 songs of each style are kept, to play again if a new one can't be made in time.
   - If the phone pauses the reading the moment the music starts (some phones won't play two sounds at once), the music turns itself off and reading carries on.
-- **Voices:** pick from about ten English voices (US and UK) under **⋯ › Voice**. The **iPhone voice** option uses Apple's built-in voices with no download, but iOS stops it when the screen locks.
+- **Voices:** pick from about ten English voices (US and UK) under **⋯ › Voice**, and hear a sample of each before downloading. The **iPhone voice** option uses Apple's built-in voices with no download, but iOS stops it when the screen locks.
 
 ### Good to know
 
@@ -74,14 +84,19 @@ A new version reaches the app once it's merged into `main` and the publish run h
 | `web/js/icons.js` | The app's line icons |
 | `web/js/version.js` | The version number shown in the library's corner and a line on what's new; the app reads it from the website to offer updates (bump it with each release) |
 | `web/js/update.js` | Updating from inside the app: checks the website's version, downloads every app file fresh, then restarts |
-| `web/js/text.js` | Reading order for two-column pages, drops page numbers and headers, paragraphs, sentence splitting |
+| `web/js/text.js` | Reading order for two-column pages, drops page numbers and headers, paragraphs, sentence splitting, pronunciation fixes |
+| `web/js/ebooks.js` | EPUB, plain-text, web-article and pasted-text books: chapters from the book's table of contents, leaving out contents pages, notes and license text |
+| `web/js/store.js` | Free books: searching and downloading from Standard Ebooks and Project Gutenberg (via the Internet Archive) |
+| `web/js/lookup.js` | Word meanings (Free Dictionary API, Wiktionary) |
+| `web/js/stats.js` | Listening time per day and per book |
+| `web/js/backup.js` | Backup and restore of the library in one .zip file |
 | `web/js/pdfdoc.js` | PDF text and page rendering (pdf.js); skips running headers and footers that repeat on nearby pages (e.g. "Free eBooks at Planet eBook.com") |
 | `web/js/ocr.js` | Text recognition (Tesseract) |
 | `web/js/imaging.js` | Page detection, straightening and shadow cleanup for scans |
 | `web/js/books.js`, `web/js/db.js` | Library and on-phone storage (IndexedDB) |
 | `web/js/app.js`, `web/index.html`, `web/css/app.css` | Screens |
 | `web/sw.js` | Offline support (app files are checked with the website each time, so updates aren't hidden by old cached copies) |
-| `web/vendor/` | Copies of pdf.js, Tesseract, ONNX Runtime Web, the Piper phonemizer, an MP3 encoder (lamejs) and an MP4 muxer, so the app doesn't depend on other websites (voices still download from Hugging Face) |
+| `web/vendor/` | Copies of pdf.js, Tesseract, ONNX Runtime Web, the Piper phonemizer, an MP3 encoder (lamejs), an MP4 muxer and a zip library (fflate), so the app doesn't depend on other websites (voices still download from Hugging Face) |
 
 ---
 

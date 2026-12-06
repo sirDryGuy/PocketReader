@@ -4,7 +4,8 @@ const HF = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/';
 function v(key, label, size) {
   const [lang, name, quality] = key.split('-');
   const path = `${lang.split('_')[0]}/${lang}/${name}/${quality}/${key}.onnx`;
-  return { id: key, label, size, modelUrl: HF + path, configUrl: HF + path + '.json' };
+  const dir = path.slice(0, path.lastIndexOf('/') + 1);
+  return { id: key, label, size, modelUrl: HF + path, configUrl: HF + path + '.json', sampleUrl: HF + dir + 'samples/speaker_0.mp3' };
 }
 
 // Sizes are approximate (MB) and only shown to help choose.

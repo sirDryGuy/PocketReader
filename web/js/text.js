@@ -219,9 +219,35 @@ export function sentenceText(content, i) {
 
 /** Text tidied for speech: no line breaks, ligatures expanded. */
 export function speakable(s) {
-  return s
+  return fixPronunciation(s)
     .replace(/\s+/g, ' ')
     .replace(/ﬁ/g, 'fi').replace(/ﬂ/g, 'fl').replace(/ﬀ/g, 'ff').replace(/ﬃ/g, 'ffi').replace(/ﬄ/g, 'ffl')
     .replace(/[“”]/g, '"').replace(/[‘’]/g, "'")
     .trim();
 }
+
+// ---------- Pronunciation fixes ----------
+// The listener's list of words to say differently ("Hermione" → "Her-my-oh-nee"). Only what's spoken
+// changes; the page shows the book's own words.
+
+let fixCache = { json: null, re: null, map: null };
+export function pronunciationFixes() {
+  try { return JSON.parse(localStorage.getItem('pr-settings') || '{}').pronounce || []; } catch { return []; }
+}
+function fixPronunciation(s) {
+  const list = pronunciationFixes().filter((f) => f.from?.trim() && f.to?.trim());
+  if (!list.length) return s;
+  const json = JSON.stringify(list);
+  if (fixCache.json !== json) {
+    const esc = (w) => w.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/['’]/g, "['’]");
+    // Longer words first, so "St. John" wins over "St.".
+    const sorted = [...list].sort((a, b) => b.from.length - a.from.length);
+    fixCache = {
+      json,
+      re: new RegExp(`(?<![\\p{L}\\p{N}])(?:${sorted.map((f) => esc(f.from)).join('|')})(?![\\p{L}\\p{N}])`, 'giu'),
+      map: new Map(sorted.map((f) => [norm(f.from), f.to.trim()])),
+    };
+  }
+  return s.replace(fixCache.re, (m) => fixCache.map.get(norm(m)) ?? m);
+}
+const norm = (w) => w.trim().toLowerCase().replace(/’/g, "'");

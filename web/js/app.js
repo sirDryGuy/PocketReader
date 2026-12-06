@@ -6,12 +6,18 @@ import { fileToCanvas, detectCorners, straighten, cleanUp, canvasToBlob } from '
 import { recognize } from './ocr.js';
 import { ranges, chapterAt } from './chapters.js';
 import { icon, iconEl, hydrateIcons } from './icons.js';
-import { fmtTime } from './voice-engine.js';
+import { fmtTime, saveSettings } from './voice-engine.js';
 import * as exporter from './export.js';
 import { pageContent } from './text.js';
 import { APP_VERSION, APP_NOTES } from './version.js';
 import { checkForUpdate, downloadUpdate, justUpdatedFrom } from './update.js';
 import { Music, STYLES, LEVELS, clearMusic } from './music.js';
+import { readEpub, readPlainText, readArticle, readPasted } from './ebooks.js';
+import * as store from './store.js';
+import { define } from './lookup.js';
+import * as stats from './stats.js';
+import { makeBackup, readBackup, restore } from './backup.js';
+import { pronunciationFixes } from './text.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {
@@ -56,16 +62,20 @@ function closeSheet(value) {
 $('#sheet-backdrop').addEventListener('click', () => closeSheet(null));
 
 /** Bottom sheet. items: [{label, sub, check, danger, value}] → resolves the chosen value (or null). */
-function sheet({ title, text, items = [], input, inputType = 'text', inputValue = '', okLabel = 'OK', closeLabel = 'Cancel' }) {
+function sheet({ title, text, body, items = [], input, inputType = 'text', inputValue = '', multiline = false, okLabel = 'OK', closeLabel = 'Cancel' }) {
   if (sheetResolve) closeSheet(null);
   items = items.filter(Boolean); // menus leave out options that don't apply as null
   const box = $('#sheet');
   box.replaceChildren();
   if (title) box.append(el('h3', {}, title));
   if (text) box.append(el('p', {}, text));
+  if (body) box.append(body);
   let field = null;
   if (input) {
-    field = el('input', { type: inputType, placeholder: input, inputmode: inputType === 'number' ? 'numeric' : null });
+    field = multiline
+      ? el('textarea', { placeholder: input, rows: 7 })
+      : el('input', { type: inputType, placeholder: input, inputmode: inputType === 'number' ? 'numeric' : null,
+        autocapitalize: inputType === 'url' ? 'off' : null, autocorrect: inputType === 'url' ? 'off' : null });
     field.value = inputValue;
     box.append(field);
     items = [{ label: okLabel, value: '__ok' }, ...items];
@@ -74,7 +84,10 @@ function sheet({ title, text, items = [], input, inputType = 'text', inputValue 
     const b = el('button', { class: 'item' + (it.danger ? ' danger' : '') },
       el('span', {}, it.label, it.sub ? el('span', { class: 'sub' }, it.sub) : null),
       it.check ? el('span', { class: 'check' }, iconEl('check', 20)) : null);
-    b.addEventListener('click', () => closeSheet(it.value === '__ok' ? field.value : it.value));
+    b.addEventListener('click', () => {
+      it.onTap?.(); // things the phone only allows straight from a tap (choosing a file, sharing)
+      closeSheet(it.value === '__ok' ? field.value : it.value);
+    });
     box.append(b);
   }
   box.append(el('button', { class: 'item cancel', onclick: () => closeSheet(null) }, closeLabel));
@@ -82,7 +95,7 @@ function sheet({ title, text, items = [], input, inputType = 'text', inputValue 
   box.hidden = false;
   if (field) {
     setTimeout(() => field.focus(), 50);
-    field.addEventListener('keydown', (e) => { if (e.key === 'Enter') closeSheet(field.value); });
+    if (!multiline) field.addEventListener('keydown', (e) => { if (e.key === 'Enter') closeSheet(field.value); });
   }
   return new Promise((resolve) => { sheetResolve = resolve; });
 }
@@ -117,7 +130,7 @@ async function renderLibrary() {
       cover,
       el('div', { class: 'book-info' },
         el('div', { class: 'book-title' }, b.title),
-        el('div', { class: 'book-sub' }, `Page ${b.page + 1} of ${b.pageCount}`),
+        el('div', { class: 'book-sub' }, `${b.author ? b.author + ' · ' : ''}Page ${b.page + 1} of ${b.pageCount}`),
         el('div', { class: 'progress' }, el('div', { style: `width:${pct}%` }))),
       more);
     row.addEventListener('click', () => openBook(b.id));
@@ -146,16 +159,136 @@ $('#pick-pdf').addEventListener('change', async (e) => {
   const file = e.target.files[0];
   e.target.value = '';
   if (!file) return;
-  busy('Opening PDF…');
+  const name = file.name || '';
+  const kind = /\.epub$/i.test(name) || file.type === 'application/epub+zip' ? 'epub'
+    : /\.txt$/i.test(name) || file.type === 'text/plain' ? 'text' : 'pdf';
+  busy(kind === 'pdf' ? 'Opening PDF…' : 'Opening book…');
   try {
-    const b = await books.addPDF(file);
+    let b;
+    if (kind === 'pdf') b = await books.addPDF(file);
+    else {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const fallback = name.replace(/\.(epub|txt)$/i, '').replace(/[_]+/g, ' ');
+      const parsed = kind === 'epub' ? readEpub(bytes) : readPlainText(store.decodeText(bytes), fallback);
+      if (!parsed.title || parsed.title === 'Untitled book') parsed.title = fallback;
+      b = await books.addTextBook(parsed, { from: kind });
+    }
     busy(null);
     await openBook(b.id);
   } catch (err) {
     busy(null);
-    toast('Couldn’t open that PDF. ' + (err.message || ''));
+    toast(`Couldn’t open that ${kind === 'pdf' ? 'PDF' : 'book'}. ` + (err.message || ''));
   }
 });
+
+// ---------------- Free books ----------------
+
+let storeSearch = 0;
+$('#free-btn').addEventListener('click', () => {
+  show('store');
+  if (!$('#store-list').children.length) runStoreSearch('');
+});
+$('#store-back').addEventListener('click', () => { show('library'); renderLibrary(); });
+$('#store-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  $('#store-q').blur();
+  runStoreSearch($('#store-q').value.trim());
+});
+
+async function runStoreSearch(q) {
+  const n = ++storeSearch;
+  const list = $('#store-list');
+  $('#store-note').textContent = q ? `Searching for “${q}”…` : 'Loading popular books…';
+  list.replaceChildren();
+  let results;
+  try {
+    results = await store.searchAll(q);
+  } catch (err) {
+    if (n !== storeSearch) return;
+    $('#store-note').textContent = navigator.onLine === false ? 'You’re offline. Connect to the internet to find books.' : `Couldn’t search right now. ${err.message || ''}`;
+    return;
+  }
+  if (n !== storeSearch) return;
+  $('#store-note').textContent = results.length ? (q ? `${results.length} found` : 'Popular classics. Search for a title or author.') : `Nothing found for “${q}”. Try the author’s last name or fewer words.`;
+  for (const r of results) {
+    const cover = el('div', { class: 'book-cover' }, (r.title.trim()[0] || '?').toUpperCase());
+    if (r.cover) {
+      const img = el('img', { src: r.cover, alt: '', loading: 'lazy' });
+      img.addEventListener('load', () => cover.replaceChildren(img), { once: true });
+    }
+    const row = el('li', { class: 'book' }, cover,
+      el('div', { class: 'book-info' },
+        el('div', { class: 'book-title' }, r.title),
+        el('div', { class: 'book-sub' }, r.author || 'Unknown author'),
+        el('span', { class: 'source-tag' }, r.note)),
+      el('span', { class: 'icon-btn', 'aria-hidden': 'true' }, iconEl('download', 22)));
+    row.addEventListener('click', () => getFreeBook(r));
+    list.append(row);
+  }
+}
+
+async function getFreeBook(r) {
+  const ok = await sheet({
+    title: r.title,
+    text: `${r.author ? r.author + ' · ' : ''}${r.note}. Free to download and keep.`,
+    items: [{ label: 'Add to my library', sub: 'Downloads the book (usually under 2 MB)', value: 'add' }],
+  });
+  if (ok !== 'add') return;
+  busy('Downloading…');
+  try {
+    const got = await store.download(r, (f, bytes) => busy(f == null ? `Downloading… ${(bytes / 1e6).toFixed(1)} MB` : `Downloading… ${Math.round(f * 100)}%`));
+    busy('Preparing the book…');
+    const parsed = got.kind === 'epub' ? readEpub(got.bytes) : readPlainText(store.decodeText(got.bytes, got.latin1), r.title);
+    if (!parsed.title || parsed.title === 'Untitled book') parsed.title = r.title;
+    if (!parsed.author) parsed.author = r.author;
+    const b = await books.addTextBook(parsed, { from: r.source === 'se' ? 'standardebooks' : 'gutenberg', sourceId: r.id });
+    busy(null);
+    await openBook(b.id);
+  } catch (err) {
+    busy(null);
+    toast(navigator.onLine === false ? 'You’re offline. Connect to the internet to download books.' : `Couldn’t get that book. ${err.message || ''}`);
+  }
+}
+
+// ---------------- Articles and pasted text ----------------
+
+$('#article-btn').addEventListener('click', async () => {
+  const v = await sheet({
+    title: 'Add an article or text',
+    text: 'Paste a link to a web article, or paste the text itself.',
+    input: 'https://… or the text', multiline: true, okLabel: 'Add',
+  });
+  if (!v || !v.trim()) return;
+  const t = v.trim();
+  if (/^https?:\/\/\S+$/i.test(t)) return addArticle(t);
+  if (t.length < 20) return toast('That’s too short to read. Paste a link, or more of the text.');
+  const b = await books.addTextBook(readPasted(t), { from: 'pasted' });
+  await openBook(b.id);
+});
+
+async function addArticle(url) {
+  busy('Getting the article…');
+  let html = null;
+  try {
+    const res = await fetch(url, { mode: 'cors' });
+    if (res.ok) html = await res.text();
+  } catch {}
+  busy(null);
+  const parsed = html && readArticle(html, url);
+  if (!parsed || parsed.sections[0].paragraphs.join(' ').length < 200) {
+    // Most websites don't let other apps read their pages.
+    const v = await sheet({
+      title: html ? 'Couldn’t find the article on that page' : 'That website won’t share its page',
+      text: (html ? '' : 'Most news sites only let their own pages read their articles. ') +
+        'Open the article in Safari, select the text (or use Reader view and Select All), copy it, then paste it here.',
+      items: [{ label: 'Paste the text instead', value: 'paste' }],
+    });
+    if (v === 'paste') $('#article-btn').click();
+    return;
+  }
+  const b = await books.addTextBook(parsed, { from: 'article', url });
+  await openBook(b.id);
+}
 
 $('#lib-menu-btn').addEventListener('click', async () => {
   let used = '';
@@ -170,12 +303,21 @@ $('#lib-menu-btn').addEventListener('click', async () => {
     items: [
       ...voices.map((id) => ({ label: `Remove voice: ${voiceById(id).label}`, value: 'rm:' + id, danger: true })),
       { label: 'Check for updates', sub: `You have version ${APP_VERSION}`, value: 'update' },
+      { label: 'Listening stats', value: 'stats' },
+      { label: 'Back up my library', sub: 'Books, places, notes and settings in one file', value: 'backup' },
+      { label: 'Restore from a backup…', value: 'restore', onTap: () => $('#pick-backup').click() },
+      { label: 'Pronunciation fixes…', sub: 'Words the voice says wrong', value: 'pron' },
+      { label: 'Lock-screen buttons…', sub: SKIP_MODES[reader.skipMode()].label, value: 'skip' },
       { label: 'Delete all saved audio', sub: 'Audio and music are made again when you listen.', value: 'audio' },
       { label: 'Show the welcome guide', value: 'welcome' },
     ],
   });
   if (!choice) return;
   if (choice === 'update') updateMenu();
+  else if (choice === 'stats') openStats();
+  else if (choice === 'backup') backupLibrary();
+  else if (choice === 'pron') pronunciationMenu();
+  else if (choice === 'skip') skipMenu();
   else if (choice.startsWith('rm:')) { await removeVoice(choice.slice(3)); toast('Voice removed.'); }
   else if (choice === 'audio') { await reader.clearAudio(); await clearMusic().catch(() => {}); toast('Saved audio deleted.'); }
   else if (choice === 'welcome') {
@@ -296,14 +438,200 @@ async function renderPageText() {
       if (/\n\s*\n/.test(between) && p.childNodes.length) { box.append(p); p = el('p'); }
       else if (between && p.childNodes.length) p.append(' ');
       const span = el('span', { class: 's', 'data-i': i }, c.text.slice(s.start, s.end));
-      span.addEventListener('click', () => reader.tapSentence(i));
+      span.addEventListener('click', () => { if (Date.now() - lastLongPress > 700) reader.tapSentence(i); });
       p.append(span);
       cursor = s.end;
     });
     box.append(p);
+    showMarks();
   }
   $('#page-scroll').scrollTop = 0;
   highlight(true);
+}
+
+// ---------------- Bookmarks, highlights and notes ----------------
+// Press and hold a sentence: look up a word, bookmark the spot, highlight it or add a note.
+// A book keeps them as marks: [{id, page, sentence, text, bookmark, highlight, note, created}].
+
+let lastLongPress = 0;
+const marksOf = (b) => (b.marks ||= []);
+const markAt = (page, i) => reader.book && marksOf(reader.book).find((m) => m.page === page && m.sentence === i);
+
+function showMarks() {
+  const box = $('#page-text');
+  for (const span of box.querySelectorAll('.s')) {
+    const m = markAt(reader.page, Number(span.dataset.i));
+    span.classList.toggle('hl', !!m?.highlight);
+    span.classList.toggle('bm', !!m?.bookmark);
+    span.classList.toggle('noted', !!m?.note);
+  }
+}
+
+(() => {
+  const box = $('#page-text');
+  let timer = null, start = null;
+  const cancel = () => { clearTimeout(timer); timer = null; };
+  box.addEventListener('touchstart', (e) => {
+    const span = e.target.closest('.s');
+    if (!span || e.touches.length > 1) return;
+    const t = e.touches[0];
+    start = { x: t.clientX, y: t.clientY };
+    cancel();
+    timer = setTimeout(() => { timer = null; lastLongPress = Date.now(); navigator.vibrate?.(10); sentenceMenu(span, start.x, start.y); }, 480);
+  }, { passive: true });
+  box.addEventListener('touchmove', (e) => {
+    const t = e.touches[0];
+    if (start && Math.hypot(t.clientX - start.x, t.clientY - start.y) > 10) cancel();
+  }, { passive: true });
+  box.addEventListener('touchend', (e) => { cancel(); if (Date.now() - lastLongPress < 700) e.preventDefault(); });
+  box.addEventListener('touchcancel', cancel);
+  // A right click (computer), or a long press where the phone reports it this way.
+  box.addEventListener('contextmenu', (e) => {
+    const span = e.target.closest('.s');
+    if (!span) return;
+    e.preventDefault();
+    if (sheetResolve && Date.now() - lastLongPress < 700) return; // the long press already opened it
+    lastLongPress = Date.now();
+    sentenceMenu(span, e.clientX, e.clientY);
+  });
+})();
+
+/** The word at a point on the screen, inside a sentence's span. */
+function wordAt(span, x, y) {
+  const node = span.firstChild;
+  if (!node || node.nodeType !== 3) return null;
+  const range = document.createRange();
+  for (const m of node.textContent.matchAll(/[\p{L}\p{M}\p{N}]+(?:['’-][\p{L}\p{M}]+)*/gu)) {
+    range.setStart(node, m.index);
+    range.setEnd(node, m.index + m[0].length);
+    for (const r of range.getClientRects()) {
+      if (x >= r.left - 3 && x <= r.right + 3 && y >= r.top - 3 && y <= r.bottom + 3) return /\p{L}/u.test(m[0]) ? m[0] : null;
+    }
+  }
+  return null;
+}
+
+async function sentenceMenu(span, x, y) {
+  const b = reader.book;
+  if (!b) return;
+  const page = reader.page, i = Number(span.dataset.i);
+  const text = span.textContent.trim();
+  const word = wordAt(span, x, y);
+  span.classList.add('pressed');
+  const m = markAt(page, i);
+  const v = await sheet({
+    title: text.length > 90 ? text.slice(0, 88) + '…' : text,
+    items: [
+      word ? { label: `Look up “${word}”`, sub: 'Its meaning, from a dictionary', value: 'lookup' } : null,
+      { label: m?.bookmark ? 'Remove bookmark' : 'Bookmark this spot', value: 'bookmark' },
+      { label: m?.highlight ? 'Remove highlight' : 'Highlight', value: 'highlight' },
+      { label: m?.note ? 'Edit note…' : 'Add a note…', sub: m?.note || null, value: 'note' },
+      { label: 'Read from here', value: 'here' },
+      { label: 'Copy', value: 'copy' },
+    ],
+  });
+  span.classList.remove('pressed');
+  if (!v || reader.book !== b) return;
+  if (v === 'lookup') return lookUp(word);
+  if (v === 'here') { reader.tapSentence(i); if (!reader.playing) onPlayTap(); return; }
+  if (v === 'copy') {
+    try { await navigator.clipboard.writeText(text); } catch { toast('Couldn’t copy on this phone.'); }
+    return;
+  }
+  let mark = m;
+  if (!mark) {
+    mark = { id: db.newId(), page, sentence: i, text: text.slice(0, 400), bookmark: false, highlight: false, note: '', created: Date.now() };
+  }
+  if (v === 'bookmark') mark.bookmark = !mark.bookmark;
+  else if (v === 'highlight') mark.highlight = !mark.highlight;
+  else if (v === 'note') {
+    const n = await sheet({ title: 'Note', text: `Page ${page + 1}: “${text.slice(0, 120)}${text.length > 120 ? '…' : ''}”`, input: 'Your note', inputValue: mark.note, multiline: true, okLabel: 'Save' });
+    if (n == null) return;
+    mark.note = n.trim();
+  }
+  saveMark(b, mark);
+}
+
+function saveMark(b, mark) {
+  const list = marksOf(b).filter((x) => x.id !== mark.id);
+  if (mark.bookmark || mark.highlight || mark.note) list.push(mark);
+  list.sort((a, c) => a.page - c.page || a.sentence - c.sentence);
+  b.marks = list;
+  reader.savePosition();
+  if (reader.book === b) showMarks();
+}
+
+async function marksMenu() {
+  const b = reader.book;
+  const list = marksOf(b);
+  if (!list.length) {
+    return toast('No bookmarks or notes yet. Press and hold a sentence to bookmark it, highlight it or add a note.');
+  }
+  const kinds = (m) => [m.bookmark && 'Bookmark', m.highlight && 'Highlight', m.note && 'Note'].filter(Boolean).join(' · ');
+  const v = await sheet({
+    title: 'Bookmarks and notes',
+    items: [
+      ...list.map((m) => {
+        const ci = chapterAt(b, m.page);
+        return {
+          label: m.note || (m.text.length > 70 ? m.text.slice(0, 68) + '…' : m.text),
+          sub: `${kinds(m)} · Page ${m.page + 1}${ci >= 0 ? ` · ${b.chapters[ci].title}` : ''}`,
+          value: m.id,
+        };
+      }),
+      { label: 'Copy all as text', sub: 'To paste into notes or a message', value: '__copy' },
+    ],
+    closeLabel: 'Done',
+  });
+  if (!v) return;
+  if (v === '__copy') {
+    const out = [`${b.title}${b.author ? ` — ${b.author}` : ''}`, ''];
+    for (const m of list) {
+      out.push(`Page ${m.page + 1}: “${m.text}”`);
+      if (m.note) out.push(`Note: ${m.note}`);
+      out.push('');
+    }
+    try { await navigator.clipboard.writeText(out.join('\n')); toast('Copied.'); } catch { toast('Couldn’t copy on this phone.'); }
+    return;
+  }
+  const m = list.find((x) => x.id === v);
+  if (!m) return;
+  const a = await sheet({
+    title: m.text.length > 90 ? m.text.slice(0, 88) + '…' : m.text,
+    text: m.note ? `Note: ${m.note}` : '',
+    items: [
+      { label: 'Go there', sub: `Page ${m.page + 1}`, value: 'go' },
+      { label: m.note ? 'Edit note…' : 'Add a note…', value: 'note' },
+      { label: 'Delete', danger: true, value: 'del' },
+    ],
+  });
+  if (a === 'go') { await reader.goTo(m.page, m.sentence); }
+  else if (a === 'note') {
+    const n = await sheet({ title: 'Note', input: 'Your note', inputValue: m.note, multiline: true, okLabel: 'Save' });
+    if (n != null) { m.note = n.trim(); if (!m.note && !m.bookmark && !m.highlight) m.bookmark = true; saveMark(b, m); }
+  } else if (a === 'del') saveMark(b, { ...m, bookmark: false, highlight: false, note: '' });
+}
+
+// ---------------- Looking up a word ----------------
+
+/** Shows a word's meaning. Reading pauses meanwhile and carries on after. */
+async function lookUp(word) {
+  const wasPlaying = reader.playing;
+  if (wasPlaying) reader.pause();
+  busy(`Looking up “${word}”…`);
+  let r = null, err = null;
+  try { r = await define(word); } catch (e) { err = e; }
+  busy(null);
+  let body = null, text = '';
+  if (r) {
+    body = el('div', { class: 'definition' },
+      r.phonetic ? el('div', { class: 'phonetic' }, r.phonetic) : null,
+      r.senses.slice(0, 4).map((sense) => el('div', { class: 'sense' },
+        sense.pos ? el('div', { class: 'pos' }, sense.pos) : null,
+        el('ol', {}, sense.defs.map((d) => el('li', {}, d.text, d.example ? el('div', { class: 'example' }, `“${d.example}”`) : null))))));
+  } else text = err ? `${err.message} Looking up words needs the internet.` : 'No meaning found for this word.';
+  await sheet({ title: r?.word || word, text, body, closeLabel: wasPlaying ? 'Keep listening' : 'Done' });
+  if (wasPlaying && reader.book) reader.play();
 }
 
 function highlight(force) {
@@ -456,6 +784,10 @@ $('#play-btn').addEventListener('click', onPlayTap);
 async function onPlayTap() {
   if (reader.playing) return reader.pause();
   if (reader.buildTarget) return reader.cancelPrepare();
+  if (reader.book?.sleepStop) {
+    // The sheet's tap then counts as the tap that starts the audio.
+    if (await dozedOffMenu()) return;
+  }
   if (music.on) music.unlock(); // must happen during the tap
   if (reader.mode() !== 'neural') return reader.play();
   reader.unlockAudio(); // must happen during the tap
@@ -498,18 +830,101 @@ $('#speed-btn').addEventListener('click', async () => {
 });
 
 $('#sleep-btn').addEventListener('click', async () => {
+  const shake = settingsNow().sleepShake !== false;
   const v = await sheet({
     title: 'Sleep timer',
+    text: 'Reading stops gently at the end of a sentence. Next time you play, you can go back to where you dozed off.',
     items: [
       { label: 'Off', value: 'off', check: !reader.sleepEnd && !reader.sleepAtPageEnd && !reader.sleepAtChapterEnd },
+      reader.sleepEnd ? { label: 'Add 10 minutes', value: 'more' } : null,
       ...[5, 10, 15, 30, 45, 60, 90].map((m) => ({ label: `${m} minutes`, value: m })),
       { label: 'At the end of this page', value: 'page', check: reader.sleepAtPageEnd },
       reader.book.chapters?.length ? { label: 'At the end of this chapter', value: 'chapter', check: reader.sleepAtChapterEnd } : null,
+      hasMotion() ? { label: 'Shake the phone for 10 more minutes', sub: shake ? 'On · works while the screen is on' : 'Off', value: 'shake', check: shake } : null,
     ],
   });
   if (v === 'off') reader.setSleep(null);
-  else if (v) reader.setSleep(v);
+  else if (v === 'more') reader.extendSleep(10);
+  else if (v === 'shake') { saveSettings({ sleepShake: !shake }); if (!shake) askMotion(); }
+  else if (v) { reader.setSleep(v); if (shake) askMotion(); }
 });
+
+// ---------------- Sleep timer: shake for more, and going back to where you dozed off ----------------
+
+const settingsNow = () => { try { return JSON.parse(localStorage.getItem('pr-settings') || '{}'); } catch { return {}; } };
+const hasMotion = () => typeof DeviceMotionEvent !== 'undefined' && ('ontouchstart' in window);
+let motionAsked = false, motionOn = false;
+/** iPhones ask permission for the motion sensor; it must be asked during a tap. */
+function askMotion() {
+  if (motionOn || !hasMotion()) return;
+  const start = () => { motionOn = true; window.addEventListener('devicemotion', onMotion); };
+  if (typeof DeviceMotionEvent.requestPermission === 'function') {
+    if (motionAsked) return;
+    motionAsked = true;
+    DeviceMotionEvent.requestPermission().then((r) => { if (r === 'granted') start(); }).catch(() => { motionAsked = false; });
+  } else start();
+}
+let shakes = [], lastShake = 0;
+function onMotion(e) {
+  const a = e.acceleration || e.accelerationIncludingGravity;
+  if (!a || settingsNow().sleepShake === false) return;
+  const g = e.acceleration ? 0 : 9.8;
+  const force = Math.abs(Math.hypot(a.x || 0, a.y || 0, a.z || 0) - g);
+  const now = Date.now();
+  if (force < 14) return;
+  shakes = shakes.filter((t) => now - t < 1200);
+  shakes.push(now);
+  // A few strong jolts within a second, and not again for a few seconds.
+  if (shakes.length < 3 || now - lastShake < 4000) return;
+  shakes = [];
+  // While the timer runs, or for a few minutes after it stopped the reading.
+  const justStopped = reader.sleepStoppedAt && now - reader.sleepStoppedAt < 5 * 60000 && !reader.playing;
+  if (!reader.sleepEnd && !justStopped) return;
+  lastShake = now;
+  navigator.vibrate?.([60, 60, 60]);
+  if (justStopped && reader.book) {
+    if (reader.book.sleepStop) reader.book.sleepStop = null;
+    reader.extendSleep(10);
+    reader.play();
+  } else reader.extendSleep(10);
+  setStatusFlash('Sleep timer: 10 more minutes');
+}
+function setStatusFlash(text) {
+  reader.setStatus(text);
+  setTimeout(() => { if (reader.status === text) reader.setStatus(''); }, 4000);
+}
+
+/** Offers to go back to where the listener dozed off (before playing again). Returns true if handled. */
+async function dozedOffMenu() {
+  const b = reader.book;
+  const st = b?.sleepStop;
+  if (!st) return false;
+  b.sleepStop = null;
+  reader.savePosition();
+  // Only soon after (within a day), and only if the place hasn't been moved since.
+  if (Date.now() - st.at > 24 * 3600 * 1000 || !st.points?.length) return false;
+  const end = st.points[st.points.length - 1];
+  if (end.page !== reader.page || Math.abs(end.sentence - reader.sentence) > 1) return false;
+  const back = (mins) => {
+    const t = st.at - mins * 60000;
+    return [...st.points].reverse().find((p) => p.t <= t) || null;
+  };
+  const p5 = back(5), p15 = back(15), first = st.points[0];
+  const label = (p) => `${new Date(p.t).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })} · page ${p.page + 1}`;
+  const v = await sheet({
+    title: 'Fell asleep?',
+    text: 'The sleep timer stopped the reading. Go back to where you might have dozed off:',
+    items: [
+      p5 ? { label: 'Back 5 minutes', sub: label(p5), value: p5 } : null,
+      p15 && p15 !== p5 ? { label: 'Back 15 minutes', sub: label(p15), value: p15 } : null,
+      first !== p5 && first !== p15 ? { label: 'Back to when the timer started', sub: label(first), value: first } : null,
+      { label: 'Keep going from here', value: 'here' },
+    ],
+  });
+  if (!v) return true;
+  if (v !== 'here') await reader.goTo(v.page, v.sentence);
+  return false;
+}
 
 $('#reader-menu-btn').addEventListener('click', async () => {
   const b = reader.book;
@@ -518,6 +933,8 @@ $('#reader-menu-btn').addEventListener('click', async () => {
     title: b.title,
     items: [
       { label: 'Chapters…', sub: b.selected ? `Reading ${b.selected.length} of ${b.chapters.length} chapters` : 'Pick which chapters to read', value: 'chapters' },
+      { label: 'Bookmarks and notes…', sub: b.marks?.length ? `${b.marks.length} saved` : 'Press and hold a sentence to add one', value: 'marks' },
+      { label: 'Car mode', sub: 'Big buttons, easy to tap', value: 'car' },
       { label: 'Add a chapter here', sub: `Starts a chapter at page ${reader.page + 1}`, value: 'addch' },
       neural ? { label: 'Get ready to listen…', sub: 'Make audio ahead so it plays with the screen locked', value: 'prepare' } : null,
       { label: 'Voice…', sub: neural ? voiceById(reader.voiceId)?.label : 'iPhone voice', value: 'voice' },
@@ -526,12 +943,20 @@ $('#reader-menu-btn').addEventListener('click', async () => {
       { label: b.stopAfterPage ? `Stop after page ${b.stopAfterPage}…` : 'Stop after page…', value: 'stop' },
       { label: showingImage ? 'Show text' : 'Show page picture', value: 'image' },
       { label: 'Download…', sub: 'Save a video or audio of the reading', value: 'download' },
+      { label: 'Listening stats', value: 'stats' },
+      { label: 'Pronunciation fixes…', sub: 'Words the voice says wrong', value: 'pron' },
+      { label: 'Lock-screen buttons…', sub: SKIP_MODES[reader.skipMode()].label, value: 'skip' },
       { label: 'Larger text', value: 'bigger' },
       latestUpdate?.newer ? { label: `Update to version ${latestUpdate.latest}…`, sub: `You have ${APP_VERSION}`, value: 'update' } : null,
       { label: 'Smaller text', value: 'smaller' },
     ].filter(Boolean),
   });
   if (v === 'download') openDownload();
+  else if (v === 'marks') marksMenu();
+  else if (v === 'car') openCar();
+  else if (v === 'stats') openStats();
+  else if (v === 'pron') pronunciationMenu();
+  else if (v === 'skip') skipMenu();
   else if (v === 'update') updateMenu(latestUpdate);
   else if (v === 'chapters') openChapters();
   else if (v === 'addch') addChapterHere();
@@ -560,6 +985,243 @@ $('#reader-menu-btn').addEventListener('click', async () => {
     document.documentElement.style.setProperty('--font-size', fontSize + 'px');
     try { localStorage.setItem('pr-font', fontSize); } catch {}
     highlight(true);
+  }
+});
+
+// ---------------- Settings ----------------
+
+const SKIP_MODES = {
+  time: { label: 'Back and ahead 15 seconds' },
+  sentence: { label: 'Back and ahead a sentence' },
+  chapter: { label: 'Previous and next chapter' },
+};
+
+async function skipMenu() {
+  const v = await sheet({
+    title: 'Lock-screen and headphone buttons',
+    text: 'What the skip buttons do on the lock screen, in the car and on headphones (double-tap for ahead, triple-tap for back).',
+    items: Object.entries(SKIP_MODES).map(([k, m]) => ({ label: m.label, value: k, check: reader.skipMode() === k })),
+  });
+  if (v) reader.setSkipMode(v);
+}
+
+async function pronunciationMenu() {
+  const list = pronunciationFixes();
+  const v = await sheet({
+    title: 'Pronunciation fixes',
+    text: 'When the voice says a word wrong, tell it how to say it, spelled the way it sounds (for example Hermione → Her-my-oh-nee). The book’s text doesn’t change; audio already made is made again.',
+    items: [
+      { label: 'Add a word…', value: 'add' },
+      ...list.map((f, i) => ({ label: `${f.from} → ${f.to}`, sub: 'Tap to change or remove', value: 'e' + i })),
+    ],
+    closeLabel: 'Done',
+  });
+  if (!v) return;
+  const i = v === 'add' ? -1 : Number(v.slice(1));
+  const old = list[i];
+  if (old) {
+    const a = await sheet({
+      title: `${old.from} → ${old.to}`,
+      items: [{ label: 'Hear it', value: 'hear' }, { label: 'Change…', value: 'edit' }, { label: 'Remove', danger: true, value: 'rm' }],
+    });
+    if (a === 'hear') { await hearWord(old.to); return pronunciationMenu(); }
+    if (a === 'rm') { list.splice(i, 1); return savePronunciations(list); }
+    if (a !== 'edit') return pronunciationMenu();
+  }
+  const from = await sheet({ title: 'The word, as written in the book', input: 'e.g. Hermione', inputValue: old?.from || '', okLabel: 'Next' });
+  if (!from?.trim()) return;
+  const to = await sheet({ title: `How to say “${from.trim()}”`, text: 'Spell it the way it sounds. Hyphens help: Her-my-oh-nee.', input: 'e.g. Her-my-oh-nee', inputValue: old?.to || '', okLabel: 'Save' });
+  if (!to?.trim()) return;
+  const fix = { from: from.trim(), to: to.trim() };
+  if (old) list[i] = fix; else list.push(fix);
+  await savePronunciations(list);
+  const a = await sheet({ title: 'Saved', items: [{ label: `Hear “${fix.to}”`, value: 'hear' }], closeLabel: 'Done' });
+  if (a === 'hear') hearWord(fix.to);
+}
+
+async function savePronunciations(list) {
+  saveSettings({ pronounce: list });
+  // Audio already made used the old way of saying it: make it again from here on.
+  if (reader.book) {
+    const wasPlaying = reader.playing;
+    await reader.clearAudio();
+    if (wasPlaying) reader.play();
+  }
+}
+
+/** Says a word with the voice being used (system voice if none is downloaded yet). */
+async function hearWord(text) {
+  const wasPlaying = reader.playing;
+  if (wasPlaying) reader.pause();
+  try {
+    if (reader.mode() === 'neural') {
+      busy('Saying it…');
+      const wav = await reader.speakSample(text);
+      busy(null);
+      const a = new Audio(wav);
+      await a.play();
+      await new Promise((r) => { a.onended = r; setTimeout(r, 8000); });
+      URL.revokeObjectURL(wav);
+    } else if (window.speechSynthesis) {
+      speechSynthesis.speak(new SpeechSynthesisUtterance(text));
+    }
+  } catch (e) {
+    busy(null);
+    toast('Couldn’t say it: ' + e.message);
+  }
+}
+
+// ---------------- Listening stats ----------------
+
+let lastTick = Date.now();
+setInterval(() => {
+  const now = Date.now();
+  // Timers slow down with the screen locked, so the real time passed is counted (up to a minute).
+  const secs = Math.min(60, (now - lastTick) / 1000);
+  lastTick = now;
+  if (reader.book && reader.playing && !reader.waiting) stats.addListening(reader.book.id, secs);
+}, 5000);
+
+const fmtMins = (secs) => {
+  const m = Math.round(secs / 60);
+  return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60 ? `${m % 60} min` : ''}`.trim();
+};
+
+async function openStats() {
+  const from = document.querySelector('.screen:not([hidden])')?.id || 'library';
+  const st = stats.summary();
+  const all = await books.listBooks();
+  const box = $('#stats-body');
+  const max = Math.max(...st.week.map((d) => d.secs), 60);
+  const tile = (value, label) => el('div', { class: 'stat-tile' }, el('div', { class: 'stat-value' }, value), el('div', { class: 'stat-label' }, label));
+  const days = st.week.map((d, i) => el('div', { class: 'day' + (i === 6 ? ' today' : '') },
+    el('div', { class: 'day-bar-wrap' }, el('div', { class: 'day-bar', style: `height:${Math.max(d.secs ? 4 : 0, Math.round((d.secs / max) * 100))}%` })),
+    el('div', { class: 'day-mins' }, d.secs >= 60 ? String(Math.round(d.secs / 60)) : ''),
+    el('div', { class: 'day-name' }, i === 6 ? 'Today' : d.date.toLocaleDateString(undefined, { weekday: 'short' }))));
+  // When each book will be finished at this pace.
+  const reading = all.filter((b) => st.books[b.id] && b.pageCount > 1).sort((a, b) => (b.opened || 0) - (a.opened || 0)).slice(0, 5);
+  const finish = reading.map((b) => {
+    const pct = Math.round((b.page / Math.max(1, b.pageCount - 1)) * 100);
+    let when = 'Listen a little each day to see when you’ll finish.';
+    const left = reader.book?.id === b.id ? reader.secondsLeft() : (b.pageCount - b.page) * 1800 / reader.charsPerSecond / (b.rate || reader.rate);
+    if (st.perDay >= 60 && left > 0) {
+      const daysLeft = Math.ceil(left / st.perDay);
+      const d = new Date(Date.now() + daysLeft * 86400000);
+      when = daysLeft <= 1 ? 'You could finish it today.' :
+        `At your pace (${fmtMins(st.perDay)} a day), you’ll finish around ${d.toLocaleDateString(undefined, { weekday: daysLeft < 7 ? 'long' : undefined, month: 'long', day: 'numeric' })}.`;
+    }
+    return el('li', { class: 'finish' },
+      el('div', { class: 'finish-title' }, b.title),
+      el('div', { class: 'progress' }, el('div', { style: `width:${pct}%` })),
+      el('div', { class: 'muted small' }, `${pct}% · ${fmtMins(st.books[b.id])} listened · ${fmtTime(left)} left`),
+      el('div', { class: 'small' }, when));
+  });
+  box.replaceChildren(
+    el('div', { class: 'stat-tiles' },
+      tile(fmtMins(st.today), 'Today'),
+      tile(fmtMins(st.weekSecs), 'Last 7 days'),
+      tile(`${st.streak} ${st.streak === 1 ? 'day' : 'days'}`, 'Streak')),
+    el('h3', { class: 'section-title' }, 'Minutes each day'),
+    el('div', { class: 'week' }, days),
+    el('p', { class: 'muted small center' }, `${fmtMins(st.total)} listened in all.${st.streak ? '' : ' Listen a minute or more each day to build a streak.'}`),
+    reading.length ? el('h3', { class: 'section-title' }, 'Finishing your books') : null,
+    reading.length ? el('ul', { class: 'finish-list' }, finish) : null,
+  );
+  $('#stats-back').onclick = () => { show(from); if (from === 'reader') renderReader(true); };
+  show('stats');
+}
+
+// ---------------- Car mode ----------------
+
+function openCar() {
+  show('car');
+  renderCar();
+  reader.requestWakeLock(); // the screen stays on while driving
+}
+function closeCar() {
+  if (!reader.prepareTarget && !reader.buildTarget) reader.releaseWakeLock();
+  show('reader');
+  renderReader(true);
+}
+function renderCar() {
+  if ($('#car').hidden || !reader.book) return;
+  const b = reader.book;
+  const ci = chapterAt(b, reader.page);
+  $('#car-title').textContent = b.title;
+  $('#car-chapter').textContent = ci >= 0 ? b.chapters[ci].title : `Page ${reader.page + 1} of ${b.pageCount}`;
+  const active = reader.playing || reader.buildTarget;
+  const want = active ? 'pause' : 'play';
+  if ($('#car-play').dataset.state !== want) { $('#car-play').innerHTML = icon(want, 72); $('#car-play').dataset.state = want; }
+  $('#car-play').setAttribute('aria-label', active ? 'Pause' : 'Play');
+  $('#car-play').classList.toggle('making', (reader.playing && reader.waiting) || !!reader.buildTarget);
+  const hasCh = !!b.chapters?.length;
+  $('#car-prev-ch').disabled = !hasCh;
+  $('#car-next-ch').disabled = !hasCh;
+}
+reader.addEventListener('change', renderCar);
+$('#car-close').addEventListener('click', closeCar);
+$('#car-play').addEventListener('click', onPlayTap);
+$('#car-back').addEventListener('click', () => reader.skip(-15));
+$('#car-ahead').addEventListener('click', () => reader.skip(15));
+$('#car-prev-ch').addEventListener('click', () => reader.jumpChapter(-1));
+$('#car-next-ch').addEventListener('click', () => reader.jumpChapter(1));
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !$('#car').hidden) reader.requestWakeLock(); });
+
+// ---------------- Backup ----------------
+
+async function backupLibrary() {
+  busy('Making the backup…');
+  let made;
+  try {
+    made = await makeBackup((f) => busy(`Making the backup… ${Math.round(f * 100)}%`));
+  } catch (e) {
+    busy(null);
+    return toast('Couldn’t make the backup: ' + e.message);
+  }
+  busy(null);
+  const file = new File([made.blob], made.name, { type: 'application/zip' });
+  const canShare = !!navigator.canShare?.({ files: [file] });
+  const save = () => {
+    const u = URL.createObjectURL(made.blob);
+    const a = el('a', { href: u, download: made.name });
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(u), 60000);
+  };
+  await sheet({
+    title: 'Backup ready',
+    text: `${made.books} ${made.books === 1 ? 'book' : 'books'}, ${(made.blob.size / 1e6).toFixed(1)} MB. Save it in Files (or iCloud Drive) so you can restore it on any phone. Audio isn’t included: it’s made again when you listen.`,
+    items: [
+      canShare ? { label: 'Save or share the file…', value: 'share', onTap: () => navigator.share({ files: [file], title: made.name }).catch(() => {}) } : null,
+      { label: canShare ? 'Download it instead' : 'Download the file', value: 'dl', onTap: save },
+    ],
+    closeLabel: 'Done',
+  });
+}
+
+$('#pick-backup').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  let data;
+  try { data = await readBackup(f); } catch (err) { return toast(err.message); }
+  const when = new Date(data.info.created).toLocaleDateString(undefined, { year: 'numeric', month: 'long', day: 'numeric' });
+  const v = await sheet({
+    title: 'Restore this backup?',
+    text: `Made ${when}, with ${data.info.books.length} ${data.info.books.length === 1 ? 'book' : 'books'}. Books you already have are kept (their bookmarks and notes from the backup are added). Settings are set as they were in the backup.`,
+    items: [{ label: 'Restore', value: 'go' }],
+  });
+  if (v !== 'go') return;
+  busy('Restoring…');
+  try {
+    const r = await restore(data, (x) => busy(`Restoring… ${Math.round(x * 100)}%`));
+    busy(null);
+    await renderLibrary();
+    toast(`Restored. ${r.added} ${r.added === 1 ? 'book' : 'books'} added${r.merged ? `, ${r.merged} already here` : ''}.`);
+  } catch (err) {
+    busy(null);
+    toast('Couldn’t restore: ' + err.message);
   }
 });
 
@@ -602,9 +1264,10 @@ async function prepareMenu() {
 async function voiceMenu() {
   const have = await downloadedVoiceIds();
   const v = await sheet({
-    title: 'Voice',
-    text: 'Natural voices run on your phone and keep reading with the screen locked. Each one downloads once.',
+    title: 'Voice for this book',
+    text: 'Natural voices run on your phone and keep reading with the screen locked. Each one downloads once. Each book remembers its voice and speed.',
     items: [
+      { label: 'Hear the voices first…', sub: 'A short sample of each, before downloading', value: '__preview' },
       ...BUILT_IN_VOICES.map((x) => ({
         label: x.label,
         sub: have.includes(x.id) ? 'On this phone' : `Download about ${x.size} MB`,
@@ -614,6 +1277,7 @@ async function voiceMenu() {
     ],
   });
   if (!v) return;
+  if (v === '__preview') return previewVoices();
   if (v === SYSTEM_VOICE) {
     const voices = (window.speechSynthesis?.getVoices() || []).filter((x) => x.lang.startsWith('en'));
     if (voices.length) {
@@ -627,6 +1291,40 @@ async function voiceMenu() {
     }
   }
   if (v !== reader.voiceId) reader.setVoice(v);
+}
+
+let sample = null; // the voice sample playing
+async function previewVoices(playing = null) {
+  const wasPlaying = reader.playing;
+  if (wasPlaying) reader.pause();
+  const v = await sheet({
+    title: 'Hear the voices',
+    text: 'Tap a voice to hear it. This streams a few seconds of audio.',
+    items: BUILT_IN_VOICES.map((x) => ({
+      label: x.label, sub: playing === x.id ? 'Playing…' : x.size > 70 ? 'Higher quality' : null, value: x.id, check: reader.voiceId === x.id,
+      // Started during the tap, so the phone lets it play.
+      onTap: () => {
+        sample?.pause();
+        sample = new Audio(x.sampleUrl);
+        sample.play().catch(() => toast('Couldn’t play the sample. Check your internet connection.'));
+      },
+    })),
+    closeLabel: 'Done',
+  });
+  if (v) {
+    const use = await sheet({
+      title: voiceById(v).label,
+      items: [
+        { label: 'Hear it again', value: 'again', onTap: () => { sample?.pause(); sample = new Audio(voiceById(v).sampleUrl); sample.play().catch(() => {}); } },
+        reader.voiceId !== v ? { label: 'Use this voice for this book', value: 'use' } : null,
+        { label: 'Hear another voice', value: 'more' },
+      ],
+    });
+    if (use === 'use') { sample?.pause(); return reader.setVoice(v); }
+    if (use === 'again' || use === 'more') return previewVoices(use === 'again' ? v : null);
+  }
+  sample?.pause();
+  sample = null;
 }
 
 // ---------------- Chapters ----------------
@@ -682,7 +1380,7 @@ function renderChapters() {
   const now = chapterAt(b, reader.page);
   if (!finding) {
     $('#ch-note').textContent = !rs.length ? '' :
-      (b.chaptersFrom === 'bookmarks' ? 'From the PDF’s bookmarks. ' : b.chaptersFrom === 'headings' ? 'Found from headings in the text. ' : '') +
+      (b.chaptersFrom === 'bookmarks' ? 'From the PDF’s bookmarks. ' : b.chaptersFrom === 'book' ? 'From the book’s table of contents. ' : b.chaptersFrom === 'headings' ? 'Found from headings in the text. ' : '') +
       'Tick the chapters you want; reading skips the rest. Tap a name to go there.';
   }
   $('#ch-empty').hidden = !!rs.length || !!finding;

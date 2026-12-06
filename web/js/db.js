@@ -54,6 +54,9 @@ export const del = (store, key) => tx(store, 'readwrite', (s) => s.delete(key));
 export const all = (store) => tx(store, 'readonly', (s) => s.getAll());
 export const keys = (store) => tx(store, 'readonly', (s) => s.getAllKeys());
 
+/** Puts many [key, value] pairs in one go (one transaction). */
+export const putMany = (store, entries) => tx(store, 'readwrite', (s) => { for (const [k, v] of entries) s.put(v, k); });
+
 /** [key, value] pairs whose keys lie between `lower` and `upper` (inclusive). */
 export async function range(store, lower, upper) {
   const db = await open();
