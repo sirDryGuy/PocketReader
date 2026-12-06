@@ -57,10 +57,22 @@ const FRESH_AFTER_USES = 30;
 let phonemizer = null;
 let used = { chars: 0, calls: 0 };
 let pendingIds = null;
+let phonemizerFiles = null;
 async function getPhonemizer() {
   if (phonemizer && used.chars < FRESH_AFTER_CHARS && used.calls < FRESH_AFTER_USES) return phonemizer;
   phonemizer = null; // the old one is freed once nothing refers to it
+  // Its program and its 18 MB of language data are downloaded once and shared by each fresh one.
+  phonemizerFiles ||= Promise.all([
+    fetch(VENDOR + 'piper/piper_phonemize.wasm').then((r) => r.arrayBuffer()).then((b) => WebAssembly.compile(b)),
+    fetch(VENDOR + 'piper/piper_phonemize.data').then((r) => r.arrayBuffer()),
+  ]).catch((e) => { phonemizerFiles = null; throw e; });
+  const [program, data] = await phonemizerFiles;
   phonemizer = await createPiperPhonemize({
+    instantiateWasm: (imports, done) => {
+      WebAssembly.instantiate(program, imports).then((instance) => done(instance, program));
+      return {};
+    },
+    getPreloadedPackage: () => data,
     print: (line) => {
       try { const ids = JSON.parse(line).phoneme_ids; if (pendingIds) pendingIds.push(ids); } catch {}
     },

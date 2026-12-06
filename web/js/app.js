@@ -411,6 +411,7 @@ async function openBook(id) {
   $('#page-text').replaceChildren(el('div', { class: 'empty' }, 'Loading…'));
   await reader.open(b);
   renderReader(true);
+  checkReadySoon();
 }
 
 $('#back-btn').addEventListener('click', () => {
@@ -721,6 +722,63 @@ function renderStatus() {
 reader.addEventListener('change', () => renderReader(false));
 reader.addEventListener('page', () => renderReader(true));
 reader.addEventListener('ready', renderStatus);
+
+// ---------------- Audio ready ahead ----------------
+// A ring at the top right fills up as audio is made ahead of the listener: full means the usual
+// 20 minutes (or what "Get ready to listen" asked for), or everything to the end.
+
+function readyFraction() {
+  if (reader.readySecs == null) return null;
+  if (reader.readyToEnd && reader.readyAudio > 0) return 1;
+  return Math.min(1, (reader.readyAudio || 0) / reader.readyGoal());
+}
+
+function renderAudioRing() {
+  const btn = $('#audio-ring');
+  const show = !!reader.book && reader.mode() === 'neural';
+  btn.hidden = !show;
+  if (!show) return;
+  const f = readyFraction() ?? 0;
+  const pct = Math.round(f * 100);
+  $('#ring-fill').setAttribute('stroke-dasharray', `${pct} 100`);
+  btn.classList.toggle('empty', pct === 0);
+  btn.classList.toggle('making', reader.pumping && (reader.playing || reader.prepareTarget > 0 || reader.buildTarget > 0));
+  const secs = reader.readySecs || 0;
+  btn.setAttribute('aria-label', `Audio ready: ${secs ? fmtTime(secs) : 'none yet'}`);
+}
+reader.addEventListener('ready', renderAudioRing);
+reader.addEventListener('change', renderAudioRing);
+
+// After moving around the book (or opening it), look again at how much is ready from the new place.
+let readyCheck = 0;
+function checkReadySoon() {
+  clearTimeout(readyCheck);
+  readyCheck = setTimeout(() => { if (!reader.pumping) reader.refreshReady().catch(() => {}); }, 500);
+}
+reader.addEventListener('page', checkReadySoon);
+
+$('#audio-ring').addEventListener('click', async () => {
+  const secs = reader.readySecs || 0;
+  const goal = reader.readyGoal() / reader.rate;
+  const making = reader.pumping && (reader.playing || reader.prepareTarget || reader.buildTarget);
+  let text;
+  if (reader.readyToEnd && secs) text = `All the rest is ready: ${fmtTime(secs)} of listening at ${speedLabel(reader.rate)}.`;
+  else if (secs) text = `${fmtTime(secs)} of listening is ready ahead, at ${speedLabel(reader.rate)}. The ring is full at ${fmtTime(goal)}.`;
+  else text = `No audio is ready from here yet. The ring fills up as audio is made, and is full at ${fmtTime(goal)} of listening.`;
+  text += making ? ' Making more now.' : reader.playing ? '' : ' More is made while you listen, or with Get ready to listen.';
+  if (secs >= 60) text += ' With a few minutes ready you can lock the screen.';
+  const v = await sheet({
+    title: 'Audio ready',
+    text,
+    items: [
+      { label: 'Get ready to listen…', sub: 'Make audio ahead now, even while paused', value: 'prepare' },
+      reader.prepareTarget ? { label: 'Stop getting ready', danger: true, value: 'cancel' } : null,
+    ],
+    closeLabel: 'Done',
+  });
+  if (v === 'prepare') prepareMenu();
+  else if (v === 'cancel') reader.cancelPrepare();
+});
 reader.addEventListener('tick', () => renderReader(false));
 
 // ---------------- Background music ----------------
