@@ -48,7 +48,7 @@ A new version reaches the app once it's merged into `main` and the publish run h
 
   Before you start, it shows the length, how long it will take to make, and the file size. Finished downloads stay under **Downloads** in the library, so you can save them again.
   - Videos are made much faster than real time where the browser can encode video directly (WebCodecs). Otherwise the video is recorded in real time, and the estimate says so.
-- **Reading:** the sentence being read is highlighted, and you can tap any sentence to jump there. Speed runs from 0.75× to 3×. There's a "stop after page" option and an estimate of the time left. Each book remembers its place, and its own voice and speed.
+- **Reading:** the sentence being read is highlighted, and you can tap any sentence to jump there. The timeline under the text has a mark where each chapter starts (marks you've passed are coloured in), and dragging it shows which chapter you'd land in. Speed runs from 0.75× to 3×. There's a "stop after page" option and an estimate of the time left. Each book remembers its place, and its own voice and speed.
 - **Bookmarks, highlights and notes:** press and hold a sentence to bookmark it, highlight it, add a note, copy it or read from there. **⋯ › Bookmarks and notes…** lists them; tap one to jump back, or copy them all as text.
 - **Look up a word:** press and hold a word and choose **Look up**. Reading pauses while the meaning shows (from the Free Dictionary, or Wiktionary), and carries on after.
 - **Sleep timer:** stops gently at the end of a sentence (fading out where the phone allows). Shake the phone for 10 more minutes (while the screen is on, or within a few minutes after it stopped). Next time you press play, it offers to go back 5 or 15 minutes, or to when the timer started, in case you dozed off.
@@ -75,7 +75,7 @@ A new version reaches the app once it's merged into `main` and the publish run h
 | File | What it does |
 | --- | --- |
 | `web/js/player.js` | Reading engine: makes audio ahead, plays it with lock-screen controls, sleep timer, speed, position saving |
-| `web/js/tts-worker.js` | Piper neural voice (ONNX Runtime + espeak-ng phonemizer) running in a background worker |
+| `web/js/tts-worker.js` | Piper neural voice (ONNX Runtime + espeak-ng phonemizer) running in a background worker. The phonemizer has a small fixed memory that it slowly uses up, so a fresh one is started every few thousand characters |
 | `web/js/chapters.js` | Finding chapters (bookmarks or headings) and which pages belong to the chosen chapters |
 | `web/js/export.js` | Downloads: highlighted-text video (H.264 + AAC MP4, or real-time recording) and MP3 audio, with estimates |
 | `web/js/voice-engine.js`, `web/js/encode-worker.js` | Voice worker wrapper and MP3 encoding (mono or stereo) in the background |
