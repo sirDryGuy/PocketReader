@@ -49,11 +49,17 @@ async function fetchCached(url, onProgress) {
   return buf;
 }
 
-// The phonemizer (espeak-ng) is created once and reused for every sentence.
+// The phonemizer (espeak-ng) has a small, fixed amount of memory, and every use leaves a little of
+// it behind. After about 10,000 characters it runs out ("OOM"), so a fresh one is made well before
+// that, and again if it ever fails.
+const FRESH_AFTER_CHARS = 3000;
+const FRESH_AFTER_USES = 30;
 let phonemizer = null;
+let used = { chars: 0, calls: 0 };
 let pendingIds = null;
 async function getPhonemizer() {
-  if (phonemizer) return phonemizer;
+  if (phonemizer && used.chars < FRESH_AFTER_CHARS && used.calls < FRESH_AFTER_USES) return phonemizer;
+  phonemizer = null; // the old one is freed once nothing refers to it
   phonemizer = await createPiperPhonemize({
     print: (line) => {
       try { const ids = JSON.parse(line).phoneme_ids; if (pendingIds) pendingIds.push(ids); } catch {}
@@ -61,15 +67,46 @@ async function getPhonemizer() {
     printErr: () => {},
     locateFile: (f) => VENDOR + 'piper/' + f,
   });
+  used = { chars: 0, calls: 0 };
   return phonemizer;
 }
 
+/** Splits very long text (a paragraph with no full stops) into pieces of at most `max` characters. */
+function pieces(text, max = 600) {
+  const out = [];
+  let rest = text;
+  while (rest.length > max) {
+    const part = rest.slice(0, max);
+    const cut = Math.max(part.lastIndexOf(', '), part.lastIndexOf('; '), part.lastIndexOf(': '));
+    const at = cut > max * 0.4 ? cut + 1 : Math.max(part.lastIndexOf(' '), max * 0.5);
+    out.push(rest.slice(0, at).trim());
+    rest = rest.slice(at).trim();
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+
 async function phonemeIds(text) {
-  const mod = await getPhonemizer();
-  pendingIds = [];
-  mod.callMain(['-l', config.espeak.voice, '--input', JSON.stringify([{ text }]), '--espeak_data', '/espeak-ng-data']);
-  const out = pendingIds;
-  pendingIds = null;
+  const out = [];
+  for (const part of pieces(text)) {
+    for (let attempt = 0; ; attempt++) {
+      const mod = await getPhonemizer();
+      used.chars += part.length;
+      used.calls++;
+      pendingIds = [];
+      try {
+        mod.callMain(['-l', config.espeak.voice, '--input', JSON.stringify([{ text: part }]), '--espeak_data', '/espeak-ng-data']);
+        out.push(...pendingIds);
+        break;
+      } catch (err) {
+        // Out of memory (or stuck after an earlier failure): start a fresh one and try again once.
+        phonemizer = null;
+        if (attempt) throw err;
+      } finally {
+        pendingIds = null;
+      }
+    }
+  }
   return out;
 }
 

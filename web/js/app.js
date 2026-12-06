@@ -678,7 +678,8 @@ function renderReader(forcePage) {
   if (ci >= 0) $('#chapter-text').textContent = b.chapters[ci].title;
   const slider = $('#page-slider');
   slider.max = b.pageCount;
-  if (!sliding) slider.value = reader.page + 1;
+  if (!sliding) { slider.value = reader.page + 1; setTimelineFill(reader.page); }
+  renderTicks(b);
   const left = reader.secondsLeft();
   $('#time-left').textContent = left ? `${fmtTime(left)} left${b.stopAfterPage ? ` to p. ${b.stopAfterPage}` : ''}` : '';
   const active = reader.playing || reader.buildTarget;
@@ -812,10 +813,41 @@ async function onPlayTap() {
 $('#prev-btn').addEventListener('click', () => reader.jumpSentence(-1));
 $('#next-btn').addEventListener('click', () => reader.jumpSentence(1));
 
+// ---------------- Timeline ----------------
+// The page slider, with a mark where each chapter starts.
+
+const pageFraction = (b, page) => (b.pageCount > 1 ? page / (b.pageCount - 1) : 0);
+const atFraction = (f) => `calc(var(--thumb) / 2 + (100% - var(--thumb)) * ${f})`;
+
+function setTimelineFill(page) {
+  const b = reader.book;
+  if (!b) return;
+  $('.timeline').style.setProperty('--f', pageFraction(b, page));
+  // Chapters already passed are coloured in.
+  for (const t of $('#chapter-ticks').children) t.classList.toggle('done', Number(t.dataset.page) <= page);
+}
+
+let ticksFor = '';
+function renderTicks(b) {
+  const list = (b.chapters || []).filter((c) => c.page > 0 && c.page < b.pageCount);
+  const key = `${b.id}:${b.pageCount}:${list.map((c) => c.page).join(',')}`;
+  if (key === ticksFor) return;
+  ticksFor = key;
+  const box = $('#chapter-ticks');
+  box.classList.toggle('many', list.length > 40);
+  box.replaceChildren(...list.map((c) => el('span', { class: 'tick', 'data-page': c.page, style: `left:${atFraction(pageFraction(b, c.page))}` })));
+  setTimelineFill(sliding ? Number($('#page-slider').value) - 1 : reader.page);
+}
+
 let sliding = false;
 $('#page-slider').addEventListener('input', (e) => {
   sliding = true;
-  $('#page-label').textContent = `Page ${e.target.value} of ${reader.book.pageCount}`;
+  const b = reader.book;
+  const page = Number(e.target.value) - 1;
+  setTimelineFill(page);
+  // While dragging: which chapter that page is in.
+  const ci = chapterAt(b, page);
+  $('#page-label').textContent = `Page ${page + 1} of ${b.pageCount}${ci >= 0 ? ` · ${b.chapters[ci].title}` : ''}`;
 });
 $('#page-slider').addEventListener('change', (e) => {
   sliding = false;

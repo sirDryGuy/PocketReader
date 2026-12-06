@@ -46,6 +46,7 @@ export class Reader extends EventTarget {
     this.charsPerSecond = s.cps || 14;
     this.renderSpeed = s.renderSpeed || 0; // seconds of audio this phone makes per second (0 = not measured yet)
     this.buildTarget = 0;      // audio seconds to build up before playing starts by itself
+    this.restarts = 0;         // voice engine restarts in a row after errors
 
     this.audio = document.createElement('audio');
     this.audio.setAttribute('playsinline', '');
@@ -679,7 +680,16 @@ export class Reader extends EventTarget {
     } catch (err) {
       if (err?.name !== 'AbortError') { // AbortError: the voice was changed; the new voice takes over
         console.error(err);
-        this.setStatus('Something went wrong making audio: ' + err.message);
+        if (this.restarts < 2) {
+          // The voice engine ran out of memory (or crashed): start it fresh and carry on.
+          this.restarts++;
+          this.tts?.terminate();
+          this.tts = null;
+          this.voiceReady = null;
+          this.pumpAgain = true;
+        } else {
+          this.setStatus('Something went wrong making audio: ' + err.message + ' Try closing and reopening the app.');
+        }
       }
     } finally {
       this.pumping = false;
@@ -748,6 +758,7 @@ export class Reader extends EventTarget {
     }
     if (made > 2 && busy > 0.2) this.noteRenderSpeed(made / busy);
     const blob = await mp3.finish();
+    this.restarts = 0; // working again
     if (book !== this.book || tts !== this.tts) return;
     const seg = { page, from, to, starts, duration, url: URL.createObjectURL(blob) };
     // Every piece is kept, so nothing has to be made again after the app closes or the listener goes back.
