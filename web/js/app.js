@@ -12,6 +12,8 @@ import { pageContent } from './text.js';
 import { APP_VERSION, APP_NOTES } from './version.js';
 import { checkForUpdate, downloadUpdate, justUpdatedFrom } from './update.js';
 import { Music, STYLES, LEVELS, clearMusic } from './music.js';
+import { readEpub, readPlainText, readArticle, readPasted } from './ebooks.js';
+import * as store from './store.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {
@@ -56,7 +58,7 @@ function closeSheet(value) {
 $('#sheet-backdrop').addEventListener('click', () => closeSheet(null));
 
 /** Bottom sheet. items: [{label, sub, check, danger, value}] → resolves the chosen value (or null). */
-function sheet({ title, text, items = [], input, inputType = 'text', inputValue = '', okLabel = 'OK', closeLabel = 'Cancel' }) {
+function sheet({ title, text, items = [], input, inputType = 'text', inputValue = '', multiline = false, okLabel = 'OK', closeLabel = 'Cancel' }) {
   if (sheetResolve) closeSheet(null);
   items = items.filter(Boolean); // menus leave out options that don't apply as null
   const box = $('#sheet');
@@ -65,7 +67,10 @@ function sheet({ title, text, items = [], input, inputType = 'text', inputValue 
   if (text) box.append(el('p', {}, text));
   let field = null;
   if (input) {
-    field = el('input', { type: inputType, placeholder: input, inputmode: inputType === 'number' ? 'numeric' : null });
+    field = multiline
+      ? el('textarea', { placeholder: input, rows: 7 })
+      : el('input', { type: inputType, placeholder: input, inputmode: inputType === 'number' ? 'numeric' : null,
+        autocapitalize: inputType === 'url' ? 'off' : null, autocorrect: inputType === 'url' ? 'off' : null });
     field.value = inputValue;
     box.append(field);
     items = [{ label: okLabel, value: '__ok' }, ...items];
@@ -82,7 +87,7 @@ function sheet({ title, text, items = [], input, inputType = 'text', inputValue 
   box.hidden = false;
   if (field) {
     setTimeout(() => field.focus(), 50);
-    field.addEventListener('keydown', (e) => { if (e.key === 'Enter') closeSheet(field.value); });
+    if (!multiline) field.addEventListener('keydown', (e) => { if (e.key === 'Enter') closeSheet(field.value); });
   }
   return new Promise((resolve) => { sheetResolve = resolve; });
 }
@@ -117,7 +122,7 @@ async function renderLibrary() {
       cover,
       el('div', { class: 'book-info' },
         el('div', { class: 'book-title' }, b.title),
-        el('div', { class: 'book-sub' }, `Page ${b.page + 1} of ${b.pageCount}`),
+        el('div', { class: 'book-sub' }, `${b.author ? b.author + ' · ' : ''}Page ${b.page + 1} of ${b.pageCount}`),
         el('div', { class: 'progress' }, el('div', { style: `width:${pct}%` }))),
       more);
     row.addEventListener('click', () => openBook(b.id));
@@ -146,16 +151,136 @@ $('#pick-pdf').addEventListener('change', async (e) => {
   const file = e.target.files[0];
   e.target.value = '';
   if (!file) return;
-  busy('Opening PDF…');
+  const name = file.name || '';
+  const kind = /\.epub$/i.test(name) || file.type === 'application/epub+zip' ? 'epub'
+    : /\.txt$/i.test(name) || file.type === 'text/plain' ? 'text' : 'pdf';
+  busy(kind === 'pdf' ? 'Opening PDF…' : 'Opening book…');
   try {
-    const b = await books.addPDF(file);
+    let b;
+    if (kind === 'pdf') b = await books.addPDF(file);
+    else {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const fallback = name.replace(/\.(epub|txt)$/i, '').replace(/[_]+/g, ' ');
+      const parsed = kind === 'epub' ? readEpub(bytes) : readPlainText(store.decodeText(bytes), fallback);
+      if (!parsed.title || parsed.title === 'Untitled book') parsed.title = fallback;
+      b = await books.addTextBook(parsed, { from: kind });
+    }
     busy(null);
     await openBook(b.id);
   } catch (err) {
     busy(null);
-    toast('Couldn’t open that PDF. ' + (err.message || ''));
+    toast(`Couldn’t open that ${kind === 'pdf' ? 'PDF' : 'book'}. ` + (err.message || ''));
   }
 });
+
+// ---------------- Free books ----------------
+
+let storeSearch = 0;
+$('#free-btn').addEventListener('click', () => {
+  show('store');
+  if (!$('#store-list').children.length) runStoreSearch('');
+});
+$('#store-back').addEventListener('click', () => { show('library'); renderLibrary(); });
+$('#store-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  $('#store-q').blur();
+  runStoreSearch($('#store-q').value.trim());
+});
+
+async function runStoreSearch(q) {
+  const n = ++storeSearch;
+  const list = $('#store-list');
+  $('#store-note').textContent = q ? `Searching for “${q}”…` : 'Loading popular books…';
+  list.replaceChildren();
+  let results;
+  try {
+    results = await store.searchAll(q);
+  } catch (err) {
+    if (n !== storeSearch) return;
+    $('#store-note').textContent = navigator.onLine === false ? 'You’re offline. Connect to the internet to find books.' : `Couldn’t search right now. ${err.message || ''}`;
+    return;
+  }
+  if (n !== storeSearch) return;
+  $('#store-note').textContent = results.length ? (q ? `${results.length} found` : 'Popular classics. Search for a title or author.') : `Nothing found for “${q}”. Try the author’s last name or fewer words.`;
+  for (const r of results) {
+    const cover = el('div', { class: 'book-cover' }, (r.title.trim()[0] || '?').toUpperCase());
+    if (r.cover) {
+      const img = el('img', { src: r.cover, alt: '', loading: 'lazy' });
+      img.addEventListener('load', () => cover.replaceChildren(img), { once: true });
+    }
+    const row = el('li', { class: 'book' }, cover,
+      el('div', { class: 'book-info' },
+        el('div', { class: 'book-title' }, r.title),
+        el('div', { class: 'book-sub' }, r.author || 'Unknown author'),
+        el('span', { class: 'source-tag' }, r.note)),
+      el('span', { class: 'icon-btn', 'aria-hidden': 'true' }, iconEl('download', 22)));
+    row.addEventListener('click', () => getFreeBook(r));
+    list.append(row);
+  }
+}
+
+async function getFreeBook(r) {
+  const ok = await sheet({
+    title: r.title,
+    text: `${r.author ? r.author + ' · ' : ''}${r.note}. Free to download and keep.`,
+    items: [{ label: 'Add to my library', sub: 'Downloads the book (usually under 2 MB)', value: 'add' }],
+  });
+  if (ok !== 'add') return;
+  busy('Downloading…');
+  try {
+    const got = await store.download(r, (f, bytes) => busy(f == null ? `Downloading… ${(bytes / 1e6).toFixed(1)} MB` : `Downloading… ${Math.round(f * 100)}%`));
+    busy('Preparing the book…');
+    const parsed = got.kind === 'epub' ? readEpub(got.bytes) : readPlainText(store.decodeText(got.bytes, got.latin1), r.title);
+    if (!parsed.title || parsed.title === 'Untitled book') parsed.title = r.title;
+    if (!parsed.author) parsed.author = r.author;
+    const b = await books.addTextBook(parsed, { from: r.source === 'se' ? 'standardebooks' : 'gutenberg', sourceId: r.id });
+    busy(null);
+    await openBook(b.id);
+  } catch (err) {
+    busy(null);
+    toast(navigator.onLine === false ? 'You’re offline. Connect to the internet to download books.' : `Couldn’t get that book. ${err.message || ''}`);
+  }
+}
+
+// ---------------- Articles and pasted text ----------------
+
+$('#article-btn').addEventListener('click', async () => {
+  const v = await sheet({
+    title: 'Add an article or text',
+    text: 'Paste a link to a web article, or paste the text itself.',
+    input: 'https://… or the text', multiline: true, okLabel: 'Add',
+  });
+  if (!v || !v.trim()) return;
+  const t = v.trim();
+  if (/^https?:\/\/\S+$/i.test(t)) return addArticle(t);
+  if (t.length < 20) return toast('That’s too short to read. Paste a link, or more of the text.');
+  const b = await books.addTextBook(readPasted(t), { from: 'pasted' });
+  await openBook(b.id);
+});
+
+async function addArticle(url) {
+  busy('Getting the article…');
+  let html = null;
+  try {
+    const res = await fetch(url, { mode: 'cors' });
+    if (res.ok) html = await res.text();
+  } catch {}
+  busy(null);
+  const parsed = html && readArticle(html, url);
+  if (!parsed || parsed.sections[0].paragraphs.join(' ').length < 200) {
+    // Most websites don't let other apps read their pages.
+    const v = await sheet({
+      title: html ? 'Couldn’t find the article on that page' : 'That website won’t share its page',
+      text: (html ? '' : 'Most news sites only let their own pages read their articles. ') +
+        'Open the article in Safari, select the text (or use Reader view and Select All), copy it, then paste it here.',
+      items: [{ label: 'Paste the text instead', value: 'paste' }],
+    });
+    if (v === 'paste') $('#article-btn').click();
+    return;
+  }
+  const b = await books.addTextBook(parsed, { from: 'article', url });
+  await openBook(b.id);
+}
 
 $('#lib-menu-btn').addEventListener('click', async () => {
   let used = '';
@@ -682,7 +807,7 @@ function renderChapters() {
   const now = chapterAt(b, reader.page);
   if (!finding) {
     $('#ch-note').textContent = !rs.length ? '' :
-      (b.chaptersFrom === 'bookmarks' ? 'From the PDF’s bookmarks. ' : b.chaptersFrom === 'headings' ? 'Found from headings in the text. ' : '') +
+      (b.chaptersFrom === 'bookmarks' ? 'From the PDF’s bookmarks. ' : b.chaptersFrom === 'book' ? 'From the book’s table of contents. ' : b.chaptersFrom === 'headings' ? 'Found from headings in the text. ' : '') +
       'Tick the chapters you want; reading skips the rest. Tap a name to go there.';
   }
   $('#ch-empty').hidden = !!rs.length || !!finding;

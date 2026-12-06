@@ -4,6 +4,7 @@ import { openPDF, pdfTitle, pageTextLayer, renderPage, letterCount } from './pdf
 import { recognize } from './ocr.js';
 import { cleanPlain } from './text.js';
 import * as chapters from './chapters.js';
+import { paginate } from './ebooks.js';
 
 const docs = new Map(); // bookId → Promise<PDFDocumentProxy>
 const inflight = new Map(); // `${id}:${page}` → Promise<string>
@@ -56,6 +57,24 @@ export async function addText(title, pageTexts) {
   const book = {
     id, kind: 'text', title, pageCount: pageTexts.length,
     created: Date.now(), opened: 0, page: 0, sentence: 0, stopAfterPage: null,
+  };
+  await db.put('books', book);
+  return book;
+}
+
+/**
+ * Saves a book that came as text (EPUB, Gutenberg text, an article, pasted text): `parsed` is
+ * {title, author, sections}. Pages are about a printed page each; each section starts a chapter.
+ */
+export async function addTextBook(parsed, extra = {}) {
+  const { pages, chapters: found } = paginate(parsed);
+  const id = db.newId();
+  await db.putMany('texts', pages.map((t, i) => [`${id}:${i}`, t]));
+  const list = chapters.normalize(found);
+  const book = {
+    id, kind: 'text', title: (parsed.title || 'Untitled').slice(0, 200), author: parsed.author || '', pageCount: pages.length,
+    created: Date.now(), opened: 0, page: 0, sentence: 0, stopAfterPage: null,
+    chapters: list, chaptersFrom: list.length ? 'book' : null, chaptersChecked: true, ...extra,
   };
   await db.put('books', book);
   return book;

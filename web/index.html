@@ -31,10 +31,12 @@
     </button>
     <div class="add-row">
       <label class="add-btn">
-        <input type="file" id="pick-pdf" accept="application/pdf,.pdf" hidden>
-        <span class="add-ico" data-icon="file" data-size="28"></span><span>Open PDF</span>
+        <input type="file" id="pick-pdf" accept="application/pdf,.pdf,application/epub+zip,.epub,text/plain,.txt" hidden>
+        <span class="add-ico" data-icon="file" data-size="28"></span><span>Open file</span><span class="add-sub">PDF, EPUB or text</span>
       </label>
-      <button class="add-btn" id="scan-btn"><span class="add-ico" data-icon="camera" data-size="28"></span><span>Scan pages</span></button>
+      <button class="add-btn" id="scan-btn"><span class="add-ico" data-icon="camera" data-size="28"></span><span>Scan pages</span><span class="add-sub">Photos of a book</span></button>
+      <button class="add-btn" id="free-btn"><span class="add-ico" data-icon="books" data-size="28"></span><span>Free books</span><span class="add-sub">Thousands of classics</span></button>
+      <button class="add-btn" id="article-btn"><span class="add-ico" data-icon="link" data-size="28"></span><span>Article or text</span><span class="add-sub">A link or pasted text</span></button>
     </div>
     <h3 class="section-title">Books</h3>
     <ul id="book-list" class="book-list"></ul>
@@ -48,6 +50,24 @@
     </p>
   </main>
   <div id="app-version" class="version-tag" aria-label="Version"></div>
+</section>
+
+<!-- Free books -->
+<section id="store" class="screen" hidden>
+  <header class="bar">
+    <button class="icon-btn" id="store-back" aria-label="Library" data-icon="back"></button>
+    <h2 class="title">Free books</h2>
+    <span class="icon-btn" aria-hidden="true"></span>
+  </header>
+  <main class="scroll">
+    <form id="store-form" class="search-row" action="#">
+      <span class="search-ico" data-icon="search" data-size="20"></span>
+      <input id="store-q" type="search" placeholder="Title or author" enterkeyhint="search" autocomplete="off" autocorrect="off">
+    </form>
+    <p id="store-note" class="muted small store-note"></p>
+    <ul id="store-list" class="book-list"></ul>
+    <p class="muted small store-credit">Books from <b>Standard Ebooks</b> (carefully edited classics) and <b>Project Gutenberg</b> (through the Internet Archive). All are free and in the public domain in the USA.</p>
+  </main>
 </section>
 
 <!-- Reader -->

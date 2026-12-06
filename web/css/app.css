@@ -86,6 +86,19 @@ button { font: inherit; color: inherit; }
 }
 .add-btn:active { transform: scale(.98); }
 .add-ico { color: var(--accent); height: 30px; display: grid; place-items: center; }
+.add-sub { font-size: 12px; font-weight: 400; color: var(--muted); }
+
+/* Free books */
+.search-row {
+  display: flex; align-items: center; gap: 8px; margin: 0 0 12px; padding: 0 12px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 12px;
+}
+.search-row input { flex: 1; min-width: 0; border: 0; background: transparent; font: inherit; font-size: 17px; padding: 12px 0; color: var(--text); outline: none; }
+.search-ico { color: var(--muted); display: grid; place-items: center; }
+.store-note { margin: 0 4px 10px; min-height: 18px; }
+.store-credit { margin: 22px 4px 0; }
+.book-cover.tall img { object-fit: cover; }
+.source-tag { display: inline-block; font-size: 12px; color: var(--accent); margin-top: 3px; }
 .section-title {
   margin: 22px 4px 10px; font-size: 13px; font-weight: 600; letter-spacing: .06em;
   text-transform: uppercase; color: var(--muted);
@@ -225,10 +238,11 @@ input[type=range] { width: 100%; accent-color: var(--accent); margin: 6px 0 8px;
 .sheet .item .sub { display: block; font-size: 13px; color: var(--muted); }
 .sheet .item.danger { color: #d33; }
 .sheet .cancel { font-weight: 600; justify-content: center; border-top: 1px solid var(--line); margin-top: 4px; }
-.sheet input[type=text], .sheet input[type=number] {
+.sheet input[type=text], .sheet input[type=number], .sheet input[type=url], .sheet textarea {
   display: block; width: calc(100% - 40px); margin: 6px 20px 10px; padding: 12px; font-size: 17px;
   border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--text);
 }
+.sheet textarea { font: inherit; font-size: 16px; resize: vertical; max-height: 40vh; }
 
 .busy { position: fixed; inset: 0; z-index: 40; background: rgba(0,0,0,.35); display: grid; place-items: center; }
 .busy-box { background: var(--surface); padding: 20px 24px; border-radius: 16px; display: flex; gap: 14px; align-items: center; max-width: 80vw; box-shadow: var(--shadow); }
