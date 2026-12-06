@@ -2,13 +2,14 @@
 // App code: network first, checked with the website each time (so updates arrive), falling back to
 // the cache when offline.
 // Big library files (vendor/): cache first, since they never change at the same address.
-const VERSION = 'v9';
+const VERSION = 'v10';
 const APP = `app-${VERSION}`;
 const LIBS = 'libs-v1';
 const SHELL = [
   './', 'index.html', 'css/app.css', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png',
   'js/app.js', 'js/books.js', 'js/chapters.js', 'js/db.js', 'js/imaging.js', 'js/ocr.js', 'js/pdfdoc.js', 'js/player.js', 'js/text.js',
   'js/tts-worker.js', 'js/voices.js', 'js/voice-engine.js', 'js/encode-worker.js', 'js/export.js', 'js/icons.js', 'js/version.js', 'js/music.js', 'js/music-gen.js', 'js/update.js',
+  'js/ebooks.js', 'js/store.js', 'js/lookup.js', 'js/stats.js', 'js/backup.js',
 ];
 
 self.addEventListener('install', (e) => {

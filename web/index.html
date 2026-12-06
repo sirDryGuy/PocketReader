@@ -210,6 +210,31 @@
 </section>
 
 <!-- Sheets / dialogs -->
+<section id="stats" class="screen" hidden>
+  <header class="bar">
+    <button class="icon-btn" id="stats-back" aria-label="Back" data-icon="back"></button>
+    <h2 class="title">Listening stats</h2>
+    <span class="icon-btn" aria-hidden="true"></span>
+  </header>
+  <main class="scroll" id="stats-body"></main>
+</section>
+
+<section id="car" class="screen car" hidden>
+  <header class="car-head">
+    <div class="car-text"><div id="car-title" class="car-title"></div><div id="car-chapter" class="car-chapter"></div></div>
+    <button class="car-close" id="car-close">Done</button>
+  </header>
+  <div class="car-grid">
+    <button id="car-back" class="car-btn" aria-label="Back 15 seconds"><span data-icon="prev" data-size="44"></span><span>15 s back</span></button>
+    <button id="car-ahead" class="car-btn" aria-label="Ahead 15 seconds"><span data-icon="next" data-size="44"></span><span>15 s ahead</span></button>
+    <button id="car-play" class="car-play" aria-label="Play"></button>
+    <button id="car-prev-ch" class="car-btn" aria-label="Previous chapter"><span data-icon="back" data-size="40"></span><span>Chapter</span></button>
+    <button id="car-next-ch" class="car-btn" aria-label="Next chapter"><span data-icon="forward" data-size="40"></span><span>Chapter</span></button>
+  </div>
+</section>
+
+<input type="file" id="pick-backup" accept=".zip,application/zip" hidden>
+
 <div id="sheet-backdrop" class="backdrop" hidden></div>
 <div id="sheet" class="sheet" hidden role="dialog" aria-modal="true"></div>
 <div id="busy" class="busy" hidden><div class="busy-box"><div class="spinner"></div><div id="busy-text">Working…</div></div></div>
