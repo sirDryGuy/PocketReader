@@ -3,10 +3,14 @@ const HF = 'https://huggingface.co/rhasspy/piper-voices/resolve/main/';
 
 function v(key, label, size) {
   const [lang, name, quality] = key.split('-');
-  const path = `${lang.split('_')[0]}/${lang}/${name}/${quality}/${key}.onnx`;
+  const path = encodeURI(`${lang.split('_')[0]}/${lang}/${name}/${quality}/${key}.onnx`);
   const dir = path.slice(0, path.lastIndexOf('/') + 1);
-  return { id: key, label, size, modelUrl: HF + path, configUrl: HF + path + '.json', sampleUrl: HF + dir + 'samples/speaker_0.mp3' };
+  return { id: key, label, size, lang: lang.split('_')[0], modelUrl: HF + path, configUrl: HF + path + '.json', sampleUrl: HF + dir + 'samples/speaker_0.mp3' };
 }
+
+export const LANGUAGES = {
+  en: 'English', es: 'Spanish', fr: 'French', de: 'German', it: 'Italian', pt: 'Portuguese', nl: 'Dutch',
+};
 
 // Sizes are approximate (MB) and only shown to help choose.
 export const BUILT_IN_VOICES = [
@@ -21,7 +25,24 @@ export const BUILT_IN_VOICES = [
   v('en_GB-northern_english_male-medium', 'Northern English (UK, male)', 63),
   v('en_US-lessac-high', 'Lessac HQ (US, female, bigger)', 109),
   v('en_US-ryan-high', 'Ryan HQ (US, male, bigger)', 116),
+  v('es_ES-davefx-medium', 'Dave (Spain, male)', 63),
+  v('es_MX-ald-medium', 'Ald (Mexico, male)', 63),
+  v('es_AR-daniela-high', 'Daniela (Argentina, female, bigger)', 114),
+  v('fr_FR-siwis-medium', 'Siwis (France, female)', 63),
+  v('fr_FR-tom-medium', 'Tom (France, male)', 64),
+  v('de_DE-thorsten-medium', 'Thorsten (Germany, male)', 63),
+  v('de_DE-kerstin-medium', 'Kerstin (Germany, female)', 63),
+  v('it_IT-paola-medium', 'Paola (Italy, female)', 63),
+  v('it_IT-riccardo-x_low', 'Riccardo (Italy, male, smaller)', 28),
+  v('pt_BR-faber-medium', 'Faber (Brazil, male)', 63),
+  v('pt_PT-tugão-medium', 'Tugão (Portugal, male)', 63),
+  v('nl_NL-ronnie-medium', 'Ronnie (Netherlands, male)', 63),
+  v('nl_BE-nathalie-medium', 'Nathalie (Belgium, female)', 63),
 ];
+
+/** Voices in a language ('en', 'fr', …). */
+export const voicesIn = (lang) => BUILT_IN_VOICES.filter((x) => x.lang === (lang || 'en'));
+export const sameLanguage = (a, b) => (a?.lang || 'en') === (b?.lang || 'en');
 
 export const DEFAULT_VOICE = 'en_US-lessac-medium';
 export const SYSTEM_VOICE = 'system';

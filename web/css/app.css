@@ -13,7 +13,7 @@
   color-scheme: light;
 }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
+  :root:not([data-theme]) {
     --bg: #16161a;
     --surface: #222228;
     --text: #ecebe8;
@@ -31,6 +31,25 @@
   --bg: #16161a; --surface: #222228; --text: #ecebe8; --muted: #9a978f; --line: #33333a;
   --accent: #f08a4b; --accent-soft: #4a2e1d; --hl: #5a4a17; --mark: #2c4428; --shadow: 0 1px 3px rgba(0,0,0,.4);
   color-scheme: dark;
+}
+/* Reading themes, chosen in "Text and theme". */
+:root[data-theme="sepia"] {
+  --bg: #f1e7d0; --surface: #f8f0dc; --text: #3b2f22; --muted: #7d6c57; --line: #dccdaf;
+  --accent: #a4501b; --accent-soft: #ead2b3; --hl: #f4d98a; --mark: #d5dfb5;
+  color-scheme: light;
+}
+:root[data-theme="black"] {
+  --bg: #000; --surface: #121214; --text: #d9d7d2; --muted: #8b8880; --line: #26262b;
+  --accent: #f08a4b; --accent-soft: #3b2415; --hl: #4d3f12; --mark: #233a20; --shadow: none;
+  color-scheme: dark;
+}
+@font-face {
+  font-family: "OpenDyslexic"; font-weight: 400; font-display: swap;
+  src: url("../vendor/fonts/opendyslexic-latin-400-normal.woff2") format("woff2");
+}
+@font-face {
+  font-family: "OpenDyslexic"; font-weight: 700; font-display: swap;
+  src: url("../vendor/fonts/opendyslexic-latin-700-normal.woff2") format("woff2");
 }
 
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -105,7 +124,22 @@ button { font: inherit; color: inherit; }
   margin: 22px 4px 10px; font-size: 13px; font-weight: 600; letter-spacing: .06em;
   text-transform: uppercase; color: var(--muted);
 }
-.add-row + .section-title { margin-top: 4px; }
+.add-row + .section-title,
+.add-row + #queue-section > .section-title,
+.add-row + #queue-section[hidden] + .section-title { margin-top: 4px; }
+.chips { display: flex; gap: 8px; overflow-x: auto; margin: -2px 0 12px; padding: 0 2px 2px; scrollbar-width: none; }
+.chips::-webkit-scrollbar { display: none; }
+.chip {
+  flex: none; border: 1px solid var(--line); background: var(--surface); border-radius: 999px;
+  padding: 7px 13px; font-size: 14px; cursor: pointer; white-space: nowrap;
+}
+.chip.on { background: var(--text); color: var(--bg); border-color: var(--text); font-weight: 600; }
+.section-title.with-btn { display: flex; align-items: baseline; justify-content: space-between; }
+.sort-btn {
+  border: 0; background: none; color: var(--accent); font-size: 14px; font-weight: 500;
+  text-transform: none; letter-spacing: 0; cursor: pointer; padding: 4px 0 4px 12px;
+}
+#queue-list .book { border-color: var(--accent-soft); }
 
 .book-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
 .book {
@@ -151,9 +185,17 @@ button { font: inherit; color: inherit; }
 /* Reader */
 .page-text {
   font-family: "New York", "Iowan Old Style", Georgia, serif;
-  font-size: var(--font-size); line-height: 1.6;
+  font-size: var(--font-size); line-height: var(--line-height, 1.6);
   max-width: 680px; margin: 0 auto;
 }
+:root[data-font="sans"] .page-text { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; }
+:root[data-font="dyslexic"] .page-text { font-family: "OpenDyslexic", -apple-system, system-ui, sans-serif; word-spacing: .12em; }
+/* Focus mode: everything but the sentence being read fades back. */
+:root[data-focus] .page-text .s { transition: opacity .25s, background-color .15s; }
+:root[data-focus] .page-text.playing .s:not(.on) { opacity: .35; }
+/* The word being spoken (an estimate, from how long the sentence takes). */
+.page-text .w { border-radius: 3px; transition: background-color .08s; }
+.page-text .w.now { background: rgba(194, 87, 26, .28); box-shadow: 0 0 0 1px rgba(194, 87, 26, .28); }
 .page-text p { margin: 0 0 .9em; }
 .page-text .s { border-radius: 4px; cursor: pointer; transition: background-color .15s; }
 .page-text .s.on { background: var(--hl); box-shadow: 0 0 0 2px var(--hl); }
@@ -447,3 +489,27 @@ input[type=range] { width: 100%; accent-color: var(--accent); margin: 6px 0 8px;
 .audio-ring.making svg { animation: ring-pulse 1.6s ease-in-out infinite; }
 @keyframes ring-pulse { 50% { opacity: .55; } }
 @media (prefers-reduced-motion: reduce) { .audio-ring.making svg { animation: none; } }
+
+/* Text and theme sheet */
+.look { padding: 0 20px 6px; }
+.look-row { margin: 10px 0 14px; }
+.look-label { font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+.seg { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.seg-btn {
+  flex: 1; min-width: 0; padding: 9px 6px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--bg); font-size: 15px; cursor: pointer; white-space: nowrap;
+}
+.seg-btn.on { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.seg-btn.big { font-size: 19px; }
+.seg-value { min-width: 44px; text-align: center; font-variant-numeric: tabular-nums; font-weight: 600; }
+
+/* Search in a book */
+.search-form { padding: 0 20px; }
+.search-form input {
+  width: 100%; border: 1px solid var(--line); border-radius: 10px; background: var(--bg);
+  font: inherit; font-size: 17px; padding: 10px 12px; color: var(--text);
+}
+.sheet .search-note { margin: 8px 20px 4px; }
+.search-results { max-height: 55vh; overflow-y: auto; }
+.sheet .item.search-hit { font-size: 15px; line-height: 1.4; padding: 10px 20px; }
+.search-hit b { background: var(--hl); color: inherit; border-radius: 3px; padding: 0 1px; }

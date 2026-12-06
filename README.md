@@ -49,20 +49,28 @@ A new version reaches the app once it's merged into `main` and the publish run h
   Before you start, it shows the length, how long it will take to make, and the file size. Finished downloads stay under **Downloads** in the library, so you can save them again.
   - Videos are made much faster than real time where the browser can encode video directly (WebCodecs). Otherwise the video is recorded in real time, and the estimate says so.
 - **Reading:** the sentence being read is highlighted, and you can tap any sentence to jump there. The timeline under the text has a mark where each chapter starts (marks you've passed are coloured in), and dragging it shows which chapter you'd land in. Speed runs from 0.75× to 3×. There's a "stop after page" option and an estimate of the time left. Each book remembers its place, and its own voice and speed.
-- **Bookmarks, highlights and notes:** press and hold a sentence to bookmark it, highlight it, add a note, copy it or read from there. **⋯ › Bookmarks and notes…** lists them; tap one to jump back, or copy them all as text.
+- **Word by word:** while a sentence is read, the word being said is highlighted too. The voice doesn't report exactly when each word starts, so this is worked out from how far through the sentence it is (longer words and pauses take longer). Turn it off in **⋯ › Text and theme…**.
+- **Search in a book:** **⋯ › Search in this book…** finds words anywhere in the book and shows each place with the words around it; tap one to go there. (Pages that are only a picture are searched once they've been read.)
+- **Bookmarks, highlights and notes:** press and hold a sentence to bookmark it, highlight it, add a note, copy it or read from there. **⋯ › Bookmarks and notes…** lists them; tap one to jump back, copy them all as text, or **Share as a file…**: a Markdown file (grouped by chapter, with your notes and page numbers) that Notes, Obsidian, Notion or email can open. **⋯ › Share all highlights and notes…** in the library does every book at once.
 - **Look up a word:** press and hold a word and choose **Look up**. Reading pauses while the meaning shows (from the Free Dictionary, or Wiktionary), and carries on after.
 - **Sleep timer:** stops gently at the end of a sentence (fading out where the phone allows). Shake the phone for 10 more minutes (while the screen is on, or within a few minutes after it stopped). Next time you press play, it offers to go back 5 or 15 minutes, or to when the timer started, in case you dozed off.
 - **Car mode:** **⋯ › Car mode** shows huge buttons (play, 15 seconds back and ahead, previous and next chapter) and keeps the screen on.
 - **Lock-screen and headphone buttons:** choose whether the skip buttons go back and ahead 15 seconds, a sentence, or a chapter (**⋯ › Lock-screen buttons…**).
-- **Listening stats:** minutes today and for each of the last 7 days, your streak, and when you'll finish each book at your pace.
+- **Smart rewind:** after a pause, reading picks up a little before where it stopped so you catch the thread again: nothing for a few seconds, a sentence after a few minutes, two after an hour, up to five after a day or more. Turn it off in **⋯ › Text and theme…**.
+- **Text and theme:** **⋯ › Text and theme…** sets the theme (Auto, Light, Sepia, Dark or true Black), the font (Serif, Sans, or OpenDyslexic, which some people with dyslexia find easier), text size and line spacing. **Focus mode** fades everything but the sentence being read.
+- **Shelves, covers and Up next:** the library shows each book's cover (from the EPUB, or the first page of a PDF or scan) and sorts books onto **Reading**, **Want to read** and **Finished** shelves; tap a shelf to see just those, and order books by recent, title or author. In a book's **⋯** menu, **Add to Up next** queues it: when the book you're listening to ends, the next one starts by itself. Finishing a book with nothing queued marks the moment, and stats list the books you've finished.
+- **Listening stats:** minutes today and for each of the last 7 days, your streak, when you'll finish each book at your pace, and the books you've finished this year.
 - **Pronunciation fixes:** when the voice says a word wrong, add how to say it (for example Hermione → Her-my-oh-nee). Only the speech changes, never the book's text. **Hear it** plays it in your voice.
 - **Backup and restore:** **⋯ › Back up my library** in the library makes one file with your books, places, bookmarks, notes, settings and stats; save it in Files or iCloud Drive. **Restore from a backup…** puts it back, on this phone or a new one (audio isn't included; it's made again).
-- **Background music:** tap the headphones at the top of a book (or **⋯ › Background music…**) and pick **Lofi**, **Jazz** or **Study**. Calm music then plays quietly under the voice whenever the book is being read, and it keeps going with the screen locked.
+- **Background music and sounds:** tap the headphones at the top of a book (or **⋯ › Music and sounds…**) and pick **Lofi**, **Jazz** or **Study**. Calm music then plays quietly under the voice whenever the book is being read, and it keeps going with the screen locked.
   - The songs are composed and played on the phone, so there's always a new one (endless hours, never the same song twice) and nothing to download. Each is about 3 minutes; the first one takes a moment to make.
   - **Volume…** sets how loud the music is next to the voice: Quiet, Medium or Louder. (iPhones don't let web apps set an audio volume, so the volume is part of the song. Changing it makes the song again at the new level and picks up at the same spot.) **Skip this song** moves on to the next.
   - The voice comes first: music is only made while enough of the book's audio is ready. The last 8 songs of each style are kept, to play again if a new one can't be made in time.
   - If the phone pauses the reading the moment the music starts (some phones won't play two sounds at once), the music turns itself off and reading carries on.
+  - **Background sound…** adds **Rain**, **Ocean**, **Café** or **Fireplace**, with its own volume, on its own or together with the music. Each is made on the phone as a 45-second loop that fades into itself, so it repeats without a seam.
 - **Voices:** pick from about ten English voices (US and UK) under **⋯ › Voice**, and hear a sample of each before downloading. The **iPhone voice** option uses Apple's built-in voices with no download, but iOS stops it when the screen locks.
+  - **Other languages:** there are also voices in Spanish, French, German, Italian, Portuguese and Dutch. When you open a book, the app works out its language from its words; if it isn't English, it offers that language's voices (and after that, books in that language start with the voice you picked). **Voices in other languages…** in the voice list shows them all.
+  - **Dialogue in a second voice:** **⋯ › Voice… › Dialogue in a second voice…** reads what characters say (anything in quotation marks) in another voice, and the rest in the narrator's. It uses a little more memory, and audio already made for the book is made again.
 
 ### Good to know
 
@@ -81,10 +89,12 @@ A new version reaches the app once it's merged into `main` and the publish run h
 | `web/js/voice-engine.js`, `web/js/encode-worker.js` | Voice worker wrapper and MP3 encoding (mono or stereo) in the background |
 | `web/js/music-gen.js` | Background music: composes lofi, jazz and study songs (chords, bass, drums, melody) and plays them through synth voices and reverb with Web Audio, a few bars at a time |
 | `web/js/music.js` | Background music player: makes songs ahead, saves them as MP3s, plays them on their own audio element alongside the voice, volume levels |
+| `web/js/ambient.js` | Background sounds (rain, ocean, café, fireplace): synthesized from filtered noise, drops, crackles and murmur as seamless 45-second loops, played on a looping audio element |
+| `web/js/language.js` | Guessing a book's language from its most common words |
 | `web/js/icons.js` | The app's line icons |
 | `web/js/version.js` | The version number shown in the library's corner and a line on what's new; the app reads it from the website to offer updates (bump it with each release) |
 | `web/js/update.js` | Updating from inside the app: checks the website's version, downloads every app file fresh, then restarts |
-| `web/js/text.js` | Reading order for two-column pages, drops page numbers and headers, paragraphs, sentence splitting, pronunciation fixes |
+| `web/js/text.js` | Reading order for two-column pages, drops page numbers and headers, paragraphs, sentence splitting, pronunciation fixes, finding dialogue (quoted speech) |
 | `web/js/ebooks.js` | EPUB, plain-text, web-article and pasted-text books: chapters from the book's table of contents, leaving out contents pages, notes and license text |
 | `web/js/store.js` | Free books: searching and downloading from Standard Ebooks and Project Gutenberg (via the Internet Archive) |
 | `web/js/lookup.js` | Word meanings (Free Dictionary API, Wiktionary) |
@@ -96,7 +106,7 @@ A new version reaches the app once it's merged into `main` and the publish run h
 | `web/js/books.js`, `web/js/db.js` | Library and on-phone storage (IndexedDB) |
 | `web/js/app.js`, `web/index.html`, `web/css/app.css` | Screens |
 | `web/sw.js` | Offline support (app files are checked with the website each time, so updates aren't hidden by old cached copies) |
-| `web/vendor/` | Copies of pdf.js, Tesseract, ONNX Runtime Web, the Piper phonemizer, an MP3 encoder (lamejs), an MP4 muxer and a zip library (fflate), so the app doesn't depend on other websites (voices still download from Hugging Face) |
+| `web/vendor/` | Copies of pdf.js, Tesseract, ONNX Runtime Web, the Piper phonemizer, an MP3 encoder (lamejs), an MP4 muxer, a zip library (fflate) and the OpenDyslexic font (SIL Open Font License, in `vendor/fonts/`), so the app doesn't depend on other websites (voices still download from Hugging Face) |
 
 ---
 

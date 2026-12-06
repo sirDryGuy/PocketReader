@@ -174,11 +174,11 @@ function splitLong(text, start, end) {
  * A page's text split into the sentences the reader speaks one at a time.
  * Returns {text, sentences: [{start, end}], paragraphEnds: Set<index>}.
  */
-export function pageContent(text) {
+export function pageContent(text, lang = 'en') {
   text = text || '';
   const sentences = [];
   const paragraphEnds = new Set();
-  const seg = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter('en', { granularity: 'sentence' }) : null;
+  const seg = typeof Intl !== 'undefined' && Intl.Segmenter ? new Intl.Segmenter(lang || 'en', { granularity: 'sentence' }) : null;
   const paraRe = /[^\n]+(?:\n(?!\s*\n)[^\n]*)*/g;
   let m;
   while ((m = paraRe.exec(text))) {
@@ -251,3 +251,56 @@ function fixPronunciation(s) {
   return s.replace(fixCache.re, (m) => fixCache.map.get(norm(m)) ?? m);
 }
 const norm = (w) => w.trim().toLowerCase().replace(/’/g, "'");
+
+// ---------- Dialogue ----------
+
+/**
+ * Which characters of a page are inside quotation marks (“…”, "…", «…»). A quote that isn't closed
+ * ends with its paragraph. Kept on the page's content once worked out.
+ */
+function quoteMask(content) {
+  if (content.quoteMask) return content.quoteMask;
+  const t = content.text;
+  const mask = new Uint8Array(t.length);
+  let inQuote = false;
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i];
+    if (ch === '\n' && /\n\s*$/.test(t.slice(Math.max(0, i - 3), i))) inQuote = false; // a blank line: new paragraph
+    if (ch === '“' || ch === '«') { inQuote = true; mask[i] = 1; continue; }
+    if (ch === '”' || ch === '»') { mask[i] = 1; inQuote = false; continue; }
+    if (ch === '"') {
+      if (inQuote) { mask[i] = 1; inQuote = false; } else { inQuote = true; mask[i] = 1; }
+      continue;
+    }
+    mask[i] = inQuote ? 1 : 0;
+  }
+  content.quoteMask = mask;
+  return mask;
+}
+
+/**
+ * A sentence split into what the narrator says and what's in quotation marks:
+ * [{text, quote}], in order. Bits with no words (a comma, a dash) stay with the part before them.
+ */
+export function dialogueParts(content, i) {
+  const s = content.sentences[i];
+  if (!s) return [];
+  const mask = quoteMask(content);
+  const parts = [];
+  let start = s.start;
+  for (let k = s.start + 1; k <= s.end; k++) {
+    if (k === s.end || mask[k] !== mask[start]) {
+      parts.push({ text: content.text.slice(start, k), quote: !!mask[start] });
+      start = k;
+    }
+  }
+  const out = [];
+  for (const p of parts) {
+    const prev = out[out.length - 1];
+    if (!/[\p{L}\p{N}]/u.test(p.text)) { if (prev) prev.text += p.text; else out.push(p); continue; }
+    if (prev && !/[\p{L}\p{N}]/u.test(prev.text)) { prev.text += p.text; prev.quote = p.quote; continue; }
+    if (prev && prev.quote === p.quote) { prev.text += p.text; continue; }
+    out.push({ ...p });
+  }
+  return out.map((p) => ({ text: p.text.trim(), quote: p.quote })).filter((p) => p.text);
+}
