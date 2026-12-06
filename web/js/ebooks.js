@@ -160,7 +160,28 @@ export function readEpub(bytes) {
     title: meta('title') || 'Untitled book',
     author: meta('creator'),
     sections: sections.filter((s) => s.paragraphs.join('').length > 0),
+    cover: epubCover(bytes, pkg, manifest),
   };
+}
+
+/** The book's cover picture as a Blob, or null. */
+function epubCover(bytes, pkg, manifest) {
+  try {
+    const items = [...manifest.entries()];
+    const isImage = (m) => /^image\/(jpeg|png|gif|webp)/.test(m?.type || '');
+    let item = items.find(([, m]) => /\bcover-image\b/.test(m.props) && isImage(m))?.[1];
+    if (!item) {
+      const id = [...pkg.getElementsByTagName('meta')].find((m) => m.getAttribute('name') === 'cover')?.getAttribute('content');
+      if (id && isImage(manifest.get(id))) item = manifest.get(id);
+    }
+    if (!item) item = items.find(([id, m]) => isImage(m) && /cover/i.test(id + ' ' + m.href))?.[1];
+    if (!item) return null;
+    const files = unzipSync(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes), { filter: (f) => f.name === item.href });
+    const data = files[item.href];
+    return data && data.length > 100 && data.length < 8e6 ? new Blob([data], { type: item.type }) : null;
+  } catch {
+    return null;
+  }
 }
 
 // "Produced by Daniel Lazarus, Jonesey, and David Widger": a Gutenberg credit line, not part of the book.

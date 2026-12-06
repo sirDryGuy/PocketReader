@@ -38,7 +38,12 @@
       <button class="add-btn" id="free-btn"><span class="add-ico" data-icon="books" data-size="28"></span><span>Free books</span><span class="add-sub">Thousands of classics</span></button>
       <button class="add-btn" id="article-btn"><span class="add-ico" data-icon="link" data-size="28"></span><span>Article or text</span><span class="add-sub">A link or pasted text</span></button>
     </div>
-    <h3 class="section-title">Books</h3>
+    <div id="queue-section" hidden>
+      <h3 class="section-title">Up next</h3>
+      <ul id="queue-list" class="book-list"></ul>
+    </div>
+    <h3 class="section-title with-btn">Books <button id="sort-btn" class="sort-btn" hidden></button></h3>
+    <div id="shelf-chips" class="chips" hidden></div>
     <ul id="book-list" class="book-list"></ul>
     <p id="lib-empty" class="muted center" hidden>No books yet. Open a PDF or scan some pages.</p>
     <div id="downloads-section" hidden>

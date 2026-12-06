@@ -69,6 +69,7 @@ export async function addText(title, pageTexts) {
 export async function addTextBook(parsed, extra = {}) {
   const { pages, chapters: found } = paginate(parsed);
   const id = db.newId();
+  if (parsed.cover) await db.put('images', parsed.cover, `${id}:cover`);
   await db.putMany('texts', pages.map((t, i) => [`${id}:${i}`, t]));
   const list = chapters.normalize(found);
   const book = {
@@ -160,6 +161,27 @@ export async function findChapters(book, onProgress, shouldStop) {
   book.selected = null;
   await db.put('books', book);
   return book.chapters;
+}
+
+/**
+ * A small picture for the library: an EPUB's cover, a scan's first page, or a PDF's first page
+ * (drawn once and kept). null when the book has none.
+ */
+export async function coverImage(book) {
+  const kept = await db.get('images', `${book.id}:cover`);
+  if (kept) return kept;
+  if (book.kind === 'scan') return db.get('images', `${book.id}:0`);
+  if (book.kind !== 'pdf' || book.noCover) return null;
+  try {
+    const canvas = await renderPage(await getDoc(book), 0, 160);
+    const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.8));
+    canvas.width = canvas.height = 0;
+    if (blob) await db.put('images', blob, `${book.id}:cover`);
+    return blob;
+  } catch {
+    book.noCover = true;
+    return null;
+  }
 }
 
 /** A picture of the page, for the "show page" view. Returns a Blob or canvas. */

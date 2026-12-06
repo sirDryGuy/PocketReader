@@ -117,6 +117,10 @@ export function silentWavURL() {
 
 /** A playable WAV of mono samples (-1..1). */
 export function wavURL(pcm, rate) {
+  return URL.createObjectURL(wavBlob(pcm, rate));
+}
+
+export function wavBlob(pcm, rate) {
   const n = pcm.length;
   const buf = new ArrayBuffer(44 + n * 2);
   const v = new DataView(buf);
@@ -126,7 +130,7 @@ export function wavURL(pcm, rate) {
   v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
   str(36, 'data'); v.setUint32(40, n * 2, true);
   for (let i = 0; i < n; i++) v.setInt16(44 + i * 2, Math.max(-1, Math.min(1, pcm[i])) * 0x7fff, true);
-  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+  return new Blob([buf], { type: 'audio/wav' });
 }
 
 /** Seconds → "3 h 20 min", "12 min", "40 s". */

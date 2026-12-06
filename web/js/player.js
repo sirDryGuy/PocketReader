@@ -9,8 +9,8 @@
 
 import * as db from './db.js';
 import { pageText } from './books.js';
-import { pageContent, sentenceText, speakable } from './text.js';
-import { voiceById, SYSTEM_VOICE, DEFAULT_VOICE } from './voices.js';
+import { pageContent, sentenceText, speakable, dialogueParts } from './text.js';
+import { voiceById, voicesIn, SYSTEM_VOICE, DEFAULT_VOICE } from './voices.js';
 import { chapterAt, pageAllowed } from './chapters.js';
 import { TTSWorker, Mp3Stream, MP3_DELAY, silentWavURL, wavURL, settings, saveSettings } from './voice-engine.js';
 
@@ -47,6 +47,9 @@ export class Reader extends EventTarget {
     this.renderSpeed = s.renderSpeed || 0; // seconds of audio this phone makes per second (0 = not measured yet)
     this.buildTarget = 0;      // audio seconds to build up before playing starts by itself
     this.restarts = 0;         // voice engine restarts in a row after errors
+    this.dialogueVoiceId = null; // a second voice for what's in quotation marks (per book), or null
+    this.tts2 = null;
+    this.voice2Ready = null;
 
     this.audio = document.createElement('audio');
     this.audio.setAttribute('playsinline', '');
@@ -105,9 +108,15 @@ export class Reader extends EventTarget {
     const s = settings();
     let voice = book.voiceId || s.voice || DEFAULT_VOICE;
     if (voice !== SYSTEM_VOICE && !voiceById(voice)) voice = DEFAULT_VOICE;
+    // A book in another language starts with the last voice used in that language.
+    if (!book.voiceId && book.lang && voice !== SYSTEM_VOICE && voiceById(voice).lang !== book.lang) {
+      voice = s.voices?.[book.lang] || voicesIn(book.lang)[0]?.id || voice;
+    }
     if (voice !== this.voiceId) this.useVoice(voice);
     const rate = book.rate || s.rate || 1;
     if (rate !== this.rate) this.useRate(rate);
+    const d = book.dialogueVoice && voiceById(book.dialogueVoice) ? book.dialogueVoice : null;
+    if (d !== this.dialogueVoiceId) this.useDialogueVoice(d);
     book.opened = Date.now();
     db.put('books', book);
     this.pruneAudio();
@@ -228,7 +237,8 @@ export class Reader extends EventTarget {
     const wasPlaying = this.playing;
     this.stop();
     this.useVoice(id);
-    saveSettings({ voice: id });
+    const lang = voiceById(id)?.lang;
+    saveSettings({ voice: id, ...(lang ? { voices: { ...settings().voices, [lang]: id } } : {}) });
     if (this.book) { this.book.voiceId = id; this.savePosition(); }
     this.emit();
     if (wasPlaying) this.play();
@@ -241,6 +251,30 @@ export class Reader extends EventTarget {
     this.tts?.terminate();
     this.tts = null;
     this.dropSegments();
+  }
+
+  /** A second voice for dialogue (what's in quotation marks) in this book, or null for one voice. */
+  setDialogueVoice(id) {
+    const wasPlaying = this.playing;
+    this.stop();
+    this.useDialogueVoice(id);
+    if (this.book) { this.book.dialogueVoice = id; this.savePosition(); }
+    this.emit();
+    if (wasPlaying) this.play();
+    else this.refreshReady().catch(() => {});
+  }
+
+  useDialogueVoice(id) {
+    this.dialogueVoiceId = id || null;
+    this.voice2Ready = null;
+    this.tts2?.terminate();
+    this.tts2 = null;
+    this.dropSegments();
+  }
+
+  /** Dialogue gets its own voice only with natural voices, and only a different one. */
+  usesDialogueVoice() {
+    return this.mode() === 'neural' && !!this.dialogueVoiceId && this.dialogueVoiceId !== this.voiceId;
   }
 
   setSleep(minutes) {
@@ -329,11 +363,49 @@ export class Reader extends EventTarget {
     if (this.mode() === 'neural') this.unlockAudio();
     if (!/Downloading|Loading/.test(this.status)) this.status = '';
     this.playing = true;
+    if (this.book.shelf === 'want') this.book.shelf = 'reading';
     this.emit();
-    this.startAt(this.page, this.sentence);
+    const back = this.rewindAmount();
+    this.book.pausedAt = null;
+    if (!back) return this.startAt(this.page, this.sentence);
+    // Smart rewind: back a little after a pause, to pick up the thread.
+    const gen = ++this.gen;
+    this.positionBack(back).then((pos) => {
+      if (gen !== this.gen || !this.playing) return;
+      this.setPos(pos.page, pos.sentence);
+      this.savePosition();
+      this.emit('rewound');
+      this.startAt(pos.page, pos.sentence);
+    });
+  }
+
+  /** Sentences to go back after a pause: more the longer the pause. 0 when moved since, or turned off. */
+  rewindAmount() {
+    const b = this.book;
+    if (!b?.pausedAt || settings().smartRewind === false) return 0;
+    if (b.pausedPage !== this.page || b.pausedSentence !== this.sentence) return 0;
+    const mins = (Date.now() - b.pausedAt) / 60000;
+    return mins < 0.25 ? 0 : mins < 5 ? 1 : mins < 60 ? 2 : mins < 24 * 60 ? 3 : 5;
+  }
+
+  /** The place `n` sentences back from here (across pages). */
+  async positionBack(n) {
+    let page = this.page, s = this.sentence - n;
+    while (s < 0 && page > 0) {
+      page--;
+      const c = await this.content(page);
+      s += c.sentences.length;
+    }
+    return { page, sentence: Math.max(0, s) };
   }
 
   pause() {
+    if (this.playing && this.book) {
+      // Remembered for smart rewind (and kept if the app is closed).
+      this.book.pausedAt = Date.now();
+      this.book.pausedPage = this.page;
+      this.book.pausedSentence = this.sentence;
+    }
     this.playing = false;
     if (!this.sleepEnd) this.setVolume(1);
     if (this.buildTarget) { this.buildTarget = 0; this.releaseWakeLock(); }
@@ -489,8 +561,15 @@ export class Reader extends EventTarget {
       this.savePosition();
     }
     if (!next) this.setStatus(this.book.selected ? 'Finished the chapters you picked.' : 'The end of the book.');
+    const finished = !next && !this.book.selected;
+    if (finished) {
+      this.book.finished = Date.now();
+      this.book.shelf = 'finished';
+      this.savePosition();
+    }
     this.emit('page');
     this.emit();
+    if (finished) this.emit('finished');
   }
 
   /** Position just after sentence `s` of `page`, skipping empty pages. null at the end of the book. */
@@ -516,7 +595,8 @@ export class Reader extends EventTarget {
 
   /** Where a piece of a page's audio is stored. A page made in one go is stored under the page's own key. */
   audioKey(page, from = 0) {
-    const base = `${this.voiceId}:${this.book.id}:${page}`;
+    const voices = this.usesDialogueVoice() ? `${this.voiceId}+${this.dialogueVoiceId}` : this.voiceId;
+    const base = `${voices}:${this.book.id}:${page}`;
     return from ? `${base}:${from}` : base;
   }
 
@@ -524,7 +604,7 @@ export class Reader extends EventTarget {
   async storedPieces(page) {
     const base = this.audioKey(page);
     const out = [];
-    const add = (key, r) => { if (r) out.push({ key, page, from: r.from || 0, to: r.to, starts: r.starts, duration: r.duration }); };
+    const add = (key, r) => { if (r) out.push({ key, page, from: r.from || 0, to: r.to, starts: r.starts, ends: r.ends, duration: r.duration }); };
     try {
       add(base, await db.get('audio', base));
       for (const [key, r] of await db.range('audio', base + ':', base + ':￿')) add(key, r);
@@ -559,7 +639,7 @@ export class Reader extends EventTarget {
     if (!rec) { this.meta.delete(page); return null; }
     const again = inMemory(); // loaded by another call meanwhile
     if (again) return again;
-    const seg = { page, from: info.from, to: info.to, starts: info.starts, duration: info.duration, url: URL.createObjectURL(rec.blob) };
+    const seg = { page, from: info.from, to: info.to, starts: info.starts, ends: info.ends, duration: info.duration, url: URL.createObjectURL(rec.blob) };
     this.segments.set(`${page}:${seg.from}`, seg);
     return seg;
   }
@@ -598,6 +678,26 @@ export class Reader extends EventTarget {
       // Only forget this worker; a newer one (after a voice change) must be left alone.
       if (this.voiceReady === ready) this.voiceReady = null;
       if (this.tts === tts) this.tts = null;
+      tts.terminate();
+    });
+    return ready;
+  }
+
+  async ensureDialogueVoice() {
+    if (this.voice2Ready) return this.voice2Ready;
+    const voice = voiceById(this.dialogueVoiceId);
+    const tts = new TTSWorker();
+    this.tts2 = tts;
+    tts.onProgress = (loaded, total) => {
+      if (this.tts2 !== tts) return;
+      const pct = total ? Math.round((loaded / total) * 100) : 0;
+      this.setStatus(`Downloading the dialogue voice… ${pct}%`);
+    };
+    const ready = tts.load(voice).then(() => { if (this.tts2 === tts && /dialogue voice/.test(this.status)) this.setStatus(''); });
+    this.voice2Ready = ready;
+    ready.catch(() => {
+      if (this.voice2Ready === ready) this.voice2Ready = null;
+      if (this.tts2 === tts) this.tts2 = null;
       tts.terminate();
     });
     return ready;
@@ -681,6 +781,7 @@ export class Reader extends EventTarget {
         }
         try {
           await this.ensureVoice();
+          if (this.usesDialogueVoice()) await this.ensureDialogueVoice();
         } catch (err) {
           this.setStatus('Couldn’t load the voice: ' + err.message + ' Check your connection, or pick the iPhone voice in the menu.');
           if (this.playing) this.pause();
@@ -706,6 +807,9 @@ export class Reader extends EventTarget {
           this.tts?.terminate();
           this.tts = null;
           this.voiceReady = null;
+          this.tts2?.terminate();
+          this.tts2 = null;
+          this.voice2Ready = null;
           this.pumpAgain = true;
         } else {
           this.setStatus('Something went wrong making audio: ' + err.message + ' Try closing and reopening the app.');
@@ -729,6 +833,9 @@ export class Reader extends EventTarget {
     const book = this.book;
     const tts = this.tts;
     if (!tts) return;
+    const tts2 = this.usesDialogueVoice() ? this.tts2 : null;
+    if (this.usesDialogueVoice() && !tts2) return;
+    const stale = () => book !== this.book || tts !== this.tts || (tts2 && tts2 !== this.tts2);
     const len = (i) => c.sentences[i].end - c.sentences[i].start;
     let to = n - 1;
     // Don't make again what's already made further on in this page.
@@ -741,30 +848,36 @@ export class Reader extends EventTarget {
       to = end;
     }
     if (this.waiting && page === this.page) this.setStatus('Preparing audio…');
-    const starts = [];
-    let total = 0, rate = 22050, chars = 0, busy = 0, made = 0;
+    const starts = [], ends = [];
+    let total = 0, rate = 0, chars = 0, busy = 0, made = 0;
     let mp3 = null;
     const abandon = () => { mp3?.cancel(); };
     try {
       for (let i = from; i <= to; i++) {
-        if (book !== this.book || tts !== this.tts) return abandon();
+        if (stale()) return abandon();
         if (gen !== this.gen && (page < this.page || page > this.page + 3)) return abandon(); // listener moved away
         // The listener is waiting for different audio: drop this job so theirs starts sooner.
         if (this.waiting && this.playing && !(page === this.page && from <= this.sentence && this.sentence <= to)) return abandon();
-        const text = speakable(sentenceText(c, i));
-        starts.push(i === from ? 0 : total / rate + MP3_DELAY);
-        let pcm = new Float32Array(0);
-        if (/[\p{L}\p{N}]/u.test(text)) {
+        starts.push(i === from ? 0 : total / (rate || 22050) + MP3_DELAY);
+        // The sentence, or its narration and dialogue parts in two voices, one after the other.
+        const parts = tts2 ? dialogueParts(c, i) : [{ text: sentenceText(c, i), quote: false }];
+        const pcms = [];
+        for (const part of parts) {
+          const text = speakable(part.text);
+          chars += text.length;
+          if (!/[\p{L}\p{N}]/u.test(text)) continue;
           const t0 = performance.now();
-          const out = await tts.speak(text);
+          const out = await (part.quote && tts2 ? tts2 : tts).speak(text);
           busy += (performance.now() - t0) / 1000;
-          pcm = out.pcm; rate = out.sampleRate;
-          made += pcm.length / rate;
+          if (!rate) rate = out.sampleRate;
+          const p = out.sampleRate === rate ? out.pcm : resample(out.pcm, out.sampleRate, rate);
+          made += p.length / rate;
+          pcms.push(p);
         }
+        if (!rate) rate = 22050;
         if (!mp3) mp3 = new Mp3Stream(rate);
-        chars += text.length;
-        if (pcm.length) mp3.push(pcm);
-        total += pcm.length;
+        for (const p of pcms) { mp3.push(p); total += p.length; }
+        ends.push(total / rate + MP3_DELAY);
         const gap = Math.round(rate * (i === n - 1 ? PAGE_GAP : c.paragraphEnds.has(i) ? PARAGRAPH_GAP : SENTENCE_GAP));
         mp3.silence(gap); total += gap;
       }
@@ -780,10 +893,10 @@ export class Reader extends EventTarget {
     if (made > 2 && busy > 0.2) this.noteRenderSpeed(made / busy);
     const blob = await mp3.finish();
     this.restarts = 0; // working again
-    if (book !== this.book || tts !== this.tts) return;
-    const seg = { page, from, to, starts, duration, url: URL.createObjectURL(blob) };
+    if (stale()) return;
+    const seg = { page, from, to, starts, ends, duration, url: URL.createObjectURL(blob) };
     // Every piece is kept, so nothing has to be made again after the app closes or the listener goes back.
-    db.put('audio', { blob, from, to, starts, duration, created: Date.now() }, this.audioKey(page, from))
+    db.put('audio', { blob, from, to, starts, ends, duration, created: Date.now() }, this.audioKey(page, from))
       .then(() => { if (book === this.book) this.meta.delete(page); }).catch(() => {});
     this.segments.set(`${page}:${from}`, seg);
     if (this.status === 'Preparing audio…') this.setStatus('');
@@ -894,12 +1007,36 @@ export class Reader extends EventTarget {
     this.emit('ready');
   }
 
+  // ---------- Word by word ----------
+
+  /** How far through the current sentence the voice is (0..1), or null if not known. */
+  sentenceProgress() {
+    if (!this.playing || this.waiting) return null;
+    if (this.mode() === 'system') {
+      const w = this.systemWord;
+      return w && w.page === this.page && w.sentence === this.sentence ? w.fraction : null;
+    }
+    const seg = this.current;
+    if (!seg || seg.page !== this.page || this.pendingSeek || this.playGen !== this.gen) return null;
+    const i = this.sentence - seg.from;
+    if (i < 0 || i > seg.to - seg.from) return null;
+    const t0 = seg.starts[i] ?? 0;
+    // Where the speech ends (older audio doesn't know: then just before the next sentence starts).
+    const t1 = seg.ends?.[i] ?? ((seg.starts[i + 1] ?? seg.duration) - SENTENCE_GAP);
+    if (t1 <= t0) return null;
+    return Math.max(0, Math.min(1, (this.audio.currentTime - t0) / (t1 - t0)));
+  }
+
   // ---------- iPhone (system) voice ----------
 
   systemVoice() {
     const all = window.speechSynthesis ? speechSynthesis.getVoices() : [];
     const id = settings().systemVoiceURI;
-    return all.find((v) => v.voiceURI === id) || all.find((v) => v.lang === 'en-US' && /premium|enhanced/i.test(v.name)) || null;
+    const lang = this.book?.lang || 'en';
+    const saved = all.find((v) => v.voiceURI === id);
+    if (saved && saved.lang.startsWith(lang)) return saved;
+    const mine = all.filter((v) => v.lang.startsWith(lang));
+    return mine.find((v) => /premium|enhanced/i.test(v.name)) || (lang === 'en' && mine.find((v) => v.lang === 'en-US')) || mine[0] || saved || null;
   }
 
   setSystemVoice(uri) { saveSettings({ systemVoiceURI: uri }); }
@@ -919,6 +1056,12 @@ export class Reader extends EventTarget {
     const v = this.systemVoice();
     if (v) { u.voice = v; u.lang = v.lang; }
     u.rate = Math.min(2, this.rate);
+    const spoken = u.text, page = this.page, sentence = this.sentence;
+    this.systemWord = null;
+    u.onboundary = (e) => {
+      if (e.name !== 'word' || gen !== this.gen) return;
+      this.systemWord = { page, sentence, fraction: spoken.length ? e.charIndex / spoken.length : 0 };
+    };
     u.onend = () => {
       if (gen !== this.gen || !this.playing) return;
       this.sentence++;
@@ -1059,4 +1202,16 @@ export class Reader extends EventTarget {
     }
     return chars;
   }
+}
+
+/** Mono samples at another sample rate (for two voices that differ). */
+function resample(pcm, from, to) {
+  const n = Math.round(pcm.length * to / from);
+  const out = new Float32Array(n);
+  const k = from / to;
+  for (let i = 0; i < n; i++) {
+    const x = i * k, j = Math.floor(x), f = x - j;
+    out[i] = (pcm[j] ?? 0) * (1 - f) + (pcm[j + 1] ?? pcm[j] ?? 0) * f;
+  }
+  return out;
 }
