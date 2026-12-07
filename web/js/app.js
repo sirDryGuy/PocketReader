@@ -1221,7 +1221,7 @@ function renderReader(forcePage) {
   const want = active ? 'pause' : 'play';
   if ($('#play-btn').dataset.state !== want) { $('#play-btn').innerHTML = icon(want, 32); $('#play-btn').dataset.state = want; }
   $('#play-btn').setAttribute('aria-label', active ? 'Pause' : 'Play');
-  $('#play-btn').classList.toggle('making', (reader.playing && reader.waiting) || !!reader.buildTarget);
+  $('#play-btn').classList.toggle('making', (reader.playing && reader.waiting && !reader.bridging) || !!reader.buildTarget);
   $('#speed-btn').textContent = (reader.trainRate != null ? '↗ ' : '') + speedLabel(reader.playRate());
   $('#speed-btn').classList.toggle('on', reader.trainRate != null);
   const sleepOn = reader.sleepEnd || reader.sleepAtPageEnd || reader.sleepAtChapterEnd;
@@ -1234,6 +1234,8 @@ function renderStatus() {
   const st = $('#status');
   let text = reader.status;
   let warn = /Couldn|wrong|Tap play/.test(text || '');
+  if (reader.bridging && /^(Downloading|Loading) voice/.test(text || '')) text += ' · the iPhone voice reads meanwhile';
+  if (reader.bridging && text === 'Preparing audio…') text = '';
   if (!text && reader.mode() === 'system' && reader.playing) text = 'iPhone voice: reading stops if the screen locks.';
   const busyMaking = reader.playing || reader.prepareTarget || reader.buildTarget;
   if ((!text || text === 'Getting ready…') && reader.mode() === 'neural' && reader.readySecs != null && busyMaking) {
@@ -1242,14 +1244,16 @@ function renderStatus() {
     const speed = reader.speedOfMaking();
     if (reader.buildTarget) {
       const left = Math.max(0, reader.buildTarget - made) / speed;
-      text = `Building up audio so it won’t stop · starts in about ${fmtTime(left)}. Keep this screen open.`;
-    } else if (reader.waiting) text = 'Preparing audio…';
+      text = `Building up audio so it won’t stop · starts in about ${fmtTime(left)}.${reader.keepingAlive ? ' You can lock the screen.' : ' Keep this screen open.'}`;
+    } else if (reader.bridging) text = 'Reading with the iPhone voice while the natural voice gets ready…';
+    else if (reader.waiting) text = 'Preparing audio…';
     else if (reader.prepareTarget && !reader.playing) {
       const left = Math.max(0, reader.prepareTarget - made) / speed;
-      text = `Getting ready · ${Math.min(100, Math.round((made / reader.prepareTarget) * 100))}% · about ${fmtTime(left)} left. Keep this screen open.`;
+      text = `Getting ready · ${Math.min(100, Math.round((made / reader.prepareTarget) * 100))}% · about ${fmtTime(left)} left. ${reader.keepingAlive ? 'You can lock the screen or use other apps.' : 'Keep Pocket Reader open.'}`;
     } else if (r >= 60) text = `${fmtTime(r)} of audio ready ahead · OK to lock the screen`;
     else text = 'Preparing audio ahead…';
   }
+  if (!text && reader.bridging) text = 'Reading with the iPhone voice while the natural voice gets ready…';
   st.textContent = text || '';
   st.classList.toggle('warn', warn);
 }
@@ -1641,6 +1645,8 @@ function trainGraph(t) {
   return box.firstElementChild;
 }
 
+reader.addEventListener('prepared', () => { if (!document.hidden) notice('Ready to listen'); });
+reader.addEventListener('prepare-resumed', () => notice('Carrying on getting your audio ready'));
 reader.addEventListener('trained', () => notice(`Speed training: you’re at ${speedLabel(trainSettings().to)} now`));
 reader.addEventListener('train-restart', () => notice(`Speed training starts again at ${speedLabel(trainSettings().from)} after your break`));
 
@@ -2137,6 +2143,7 @@ async function listeningMenu() {
   const onOff = [[true, 'On'], [false, 'Off']];
   const flag = (k) => () => !!settingsNow()[k];
   const setFlag = (k) => (v) => saveSettings({ [k]: v });
+  segRow(body, 'iPhone voice while audio is made · reads at once, then the natural voice takes over', onOff, () => settingsNow().bridge !== false, (v) => { saveSettings({ bridge: v }); if (!v) { reader.stopBridge(); reader.emit(); } });
   segRow(body, 'Voice boost · clearer speech in the car, on a train or over noise', onOff, flag('voiceBoost'), setFlag('voiceBoost'));
   segRow(body, 'Shorter pauses · less silence between sentences (about 10% quicker)', onOff, flag('shortPauses'), setFlag('shortPauses'));
   segRow(body, 'Chapter titles · a soft chime and the title at each new chapter', onOff, flag('chapterChime'), setFlag('chapterChime'));
@@ -2300,7 +2307,7 @@ setInterval(() => {
   // Timers slow down with the screen locked, so the real time passed is counted (up to a minute).
   const secs = Math.min(60, (now - lastTick) / 1000);
   lastTick = now;
-  if (reader.book && reader.playing && !reader.waiting) {
+  if (reader.book && reader.playing && (!reader.waiting || reader.bridging)) {
     const before = stats.summary().today;
     stats.addListening(reader.book.id, secs);
     const g = goals();
@@ -2456,7 +2463,7 @@ function renderCar() {
   const want = active ? 'pause' : 'play';
   if ($('#car-play').dataset.state !== want) { $('#car-play').innerHTML = icon(want, 72); $('#car-play').dataset.state = want; }
   $('#car-play').setAttribute('aria-label', active ? 'Pause' : 'Play');
-  $('#car-play').classList.toggle('making', (reader.playing && reader.waiting) || !!reader.buildTarget);
+  $('#car-play').classList.toggle('making', (reader.playing && reader.waiting && !reader.bridging) || !!reader.buildTarget);
   const hasCh = !!b.chapters?.length;
   $('#car-prev-ch').disabled = !hasCh;
   $('#car-next-ch').disabled = !hasCh;
@@ -2620,12 +2627,13 @@ async function prepareMenu() {
       label: o.label,
       sub: wait < 5 ? 'Already ready' : `Takes about ${fmtTime(wait)}${reader.renderSpeed ? '' : ' (a guess until it has made some audio)'}`,
       value: o.audio,
+      onTap: () => reader.startKeepAlive(), // the phone only lets this start from a tap
     });
   }
   if (reader.prepareTarget) items.push({ label: 'Stop getting ready', value: 'cancel', danger: true });
   const v = await sheet({
     title: 'Get ready to listen',
-    text: `Makes the audio now, at ${speedLabel(S)}, so you can lock the screen and listen without stopping. Keep Pocket Reader open while it works.`,
+    text: `Makes the audio now, at ${speedLabel(S)}, so you can listen without stopping. It keeps going when you lock the screen or switch apps (the lock screen shows how far along it is, and a chime plays when it’s ready). Closing Pocket Reader completely stops it; it picks up again next time you open the book.`,
     items,
   });
   if (v === 'cancel') reader.cancelPrepare();
@@ -2640,6 +2648,8 @@ async function voiceMenu(allLanguages = false) {
     title: 'Voice for this book',
     text: 'Natural voices run on your phone and keep reading with the screen locked. Each one downloads once. Each book remembers its voice and speed.',
     items: [
+      { label: 'iPhone voice', sub: 'Starts instantly, nothing to download. Good for reading something quickly; it stops when the screen locks', value: SYSTEM_VOICE, check: reader.voiceId === SYSTEM_VOICE },
+      { label: 'While audio is being made', sub: reader.bridgeOn() ? 'The iPhone voice reads until the natural voice is ready ✓' : 'Wait for the natural voice', value: '__bridge' },
       { label: 'Hear the voices first…', sub: 'A short sample of each, before downloading', value: '__preview' },
       reader.mode() === 'neural' ? { label: 'Dialogue in a second voice…', sub: reader.usesDialogueVoice() ? voiceById(reader.dialogueVoiceId).label : 'Off', value: '__dialogue' } : null,
       ...shown.map((x) => ({
@@ -2647,13 +2657,24 @@ async function voiceMenu(allLanguages = false) {
         sub: have.includes(x.id) ? 'On this phone' : `Download about ${x.size} MB`,
         value: x.id, check: reader.voiceId === x.id,
       })),
-      { label: 'iPhone voice', sub: 'No download, but it stops when the screen locks', value: SYSTEM_VOICE, check: reader.voiceId === SYSTEM_VOICE },
       allLanguages ? null : { label: 'Voices in other languages…', sub: Object.values(LANGUAGES).join(', '), value: '__all' },
     ],
   });
   if (!v) return;
   if (v === '__all') return voiceMenu(true);
   if (v === '__preview') return previewVoices();
+  if (v === '__bridge') {
+    const on = await sheet({
+      title: 'While audio is being made',
+      text: 'The natural voices take a moment to make their audio (and download once). Meanwhile the iPhone voice can read, then the natural voice takes over at the next sentence. iPhones stop their own voice when the screen locks; then it waits for the natural voice.',
+      items: [
+        { label: 'Read with the iPhone voice', sub: 'Starts at once', value: 'on', check: reader.bridgeOn() },
+        { label: 'Wait for the natural voice', value: 'off', check: !reader.bridgeOn() },
+      ],
+    });
+    if (on) { saveSettings({ bridge: on === 'on' }); if (on === 'on' && reader.playing && reader.waiting) reader.startBridge(reader.gen); else if (on === 'off') { reader.stopBridge(); reader.emit(); } }
+    return;
+  }
   if (v === '__dialogue') return dialogueMenu();
   if (v === SYSTEM_VOICE) {
     const voices = (window.speechSynthesis?.getVoices() || []).filter((x) => x.lang.startsWith(lang));
