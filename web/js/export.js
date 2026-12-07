@@ -147,7 +147,7 @@ export function estimate({ chars, sentences, speed, format, charsPerSecond, make
   // Faster speech is quicker to make, roughly in proportion.
   const synth = audioSecs / makeSpeed;
   let makeSecs, bytes;
-  if (format === 'audio') {
+  if (format !== 'video') {
     makeSecs = synth * 1.05;
     bytes = audioSecs * 6000; // 48 kbps
   } else if (fast) {
@@ -167,7 +167,7 @@ export function estimate({ chars, sentences, speed, format, charsPerSecond, make
  * pages: [{index, content}] (content from pageContent), or a function to load them lazily.
  * Returns {blob, ext, mime, seconds}.
  */
-export async function make({ tts, title, chapterOf, pages, speed, format, onProgress, onSpeed, signal, unlocked }) {
+export async function make({ tts, title, author, cover, chapterOf, pages, speed, format, onProgress, onSpeed, signal, unlocked }) {
   const c = await capabilities();
   const total = pages.length;
   const totalChars = pages.reduce((s, p) => s + p.chars, 0) || 1;
@@ -202,6 +202,8 @@ export async function make({ tts, title, chapterOf, pages, speed, format, onProg
     if (busy > 1 && made > 2) onSpeed?.(made / busy);
   }
 
+  if (format === 'book') return makeAudiobook({ c, title, author, cover, chapterOf, speakAll });
+
   if (format === 'audio') {
     let mp3 = null;
     try {
@@ -235,6 +237,77 @@ export async function make({ tts, title, chapterOf, pages, speed, format, onProg
   if (c.fastVideo) return makeFast({ c, canvas, ctx, state, setPage, speakAll, check });
   if (c.record) return makeRealtime({ c, canvas, ctx, state, setPage, speakAll, check, onProgress, signal, unlocked });
   throw new Error('This browser can’t make videos. Try Audio only instead.');
+}
+
+/**
+ * An audiobook: one file with chapter marks, title, author and cover. M4B (AAC) where this phone can
+ * encode AAC, otherwise an MP3 with ID3 chapters.
+ */
+async function makeAudiobook({ c, title, author, cover, chapterOf, speakAll }) {
+  const { m4bWithChapters, id3WithChapters } = await import('./audiobook.js');
+  const chapters = [];
+  let last;
+  const mark = (index, t) => {
+    const name = chapterOf?.(index) || (chapters.length ? null : title);
+    if (name && name !== last) { chapters.push({ t, title: name }); last = name; }
+  };
+  const info = { chapters, title, author, cover };
+
+  if (c.audio?.mux === 'aac') {
+    const { Muxer, ArrayBufferTarget } = await import('../vendor/media/mp4-muxer.mjs');
+    const outRate = c.audio.sampleRate;
+    const muxer = new Muxer({ target: new ArrayBufferTarget(), audio: { codec: 'aac', sampleRate: outRate, numberOfChannels: 1 }, fastStart: false, firstTimestampBehavior: 'offset' });
+    let failure = null;
+    const aenc = new AudioEncoder({ output: (chunk, meta) => { try { muxer.addAudioChunk(chunk, meta); } catch (e) { failure = failure || e; } }, error: (e) => { failure = e; } });
+    aenc.configure({ codec: c.audio.codec, sampleRate: outRate, numberOfChannels: 1, bitrate: 64000 });
+    let t = 0;
+    const push = (pcm, rate) => {
+      const data = rate === outRate ? pcm : resample(pcm, rate, outRate);
+      if (!data.length) return;
+      const ad = new AudioData({ format: 'f32', sampleRate: outRate, numberOfFrames: data.length, numberOfChannels: 1, timestamp: Math.round(t * 1e6), data });
+      aenc.encode(ad);
+      ad.close();
+      t += data.length / outRate;
+    };
+    try {
+      await speakAll({
+        page: (index) => mark(index, t),
+        sentence: async (i, pcm, rate, gap) => {
+          if (failure) throw failure;
+          push(pcm, rate);
+          push(new Float32Array(Math.round(gap * rate)), rate);
+          while (aenc.encodeQueueSize > 20) await new Promise((r) => setTimeout(r, 5));
+        },
+      });
+      if (!t) throw new Error('There’s no text to read in what you picked.');
+      await aenc.flush();
+      if (failure) throw failure;
+    } finally {
+      try { if (aenc.state !== 'closed') aenc.close(); } catch {}
+    }
+    muxer.finalize();
+    const bytes = m4bWithChapters(muxer.target.buffer, { ...info, duration: t });
+    return { blob: new Blob([bytes], { type: 'audio/mp4' }), ext: 'm4b', mime: 'audio/mp4', seconds: t, chapters };
+  }
+
+  let mp3 = null;
+  try {
+    await speakAll({
+      page: (index) => mark(index, mp3 ? mp3.seconds + MP3_DELAY : 0),
+      sentence: (i, pcm, rate, gap) => {
+        if (!mp3) mp3 = new Mp3Stream(rate, 64);
+        if (pcm.length) mp3.push(pcm);
+        mp3.silence(Math.round(gap * rate));
+      },
+    });
+  } catch (err) {
+    mp3?.cancel();
+    throw err;
+  }
+  if (!mp3) throw new Error('There’s no text to read in what you picked.');
+  const audio = await mp3.finish();
+  const tag = id3WithChapters({ ...info, duration: mp3.seconds });
+  return { blob: new Blob([tag, audio], { type: 'audio/mpeg' }), ext: 'mp3', mime: 'audio/mpeg', seconds: mp3.seconds, chapters };
 }
 
 /**
