@@ -68,7 +68,12 @@ export class Reader extends EventTarget {
     this.unlocked = false;
     this.audio.addEventListener('timeupdate', () => this.onTime());
     this.playingSince = 0; // when the voice last started (or carried on) playing
-    this.audio.addEventListener('playing', () => { this.playingSince = Date.now(); });
+    // Moving on to the next piece of audio isn't a start; starting after a pause or a wait is.
+    this.freshStart = false;
+    this.audio.addEventListener('playing', () => {
+      if (this.freshStart || !this.playingSince) this.playingSince = Date.now();
+      this.freshStart = false;
+    });
     this.audio.addEventListener('ended', () => this.onEnded());
     this.audio.addEventListener('pause', () => {
       // Paused by the phone itself: headphones or AirPods disconnected, a phone call, another app's audio.
@@ -89,8 +94,9 @@ export class Reader extends EventTarget {
       if (!this.playing && this.current && this.mode() === 'neural' && this.audio.getAttribute('src') === this.current.url) {
         this.playing = true;
         this.pausedBy = null;
-    if (this.keepingAlive) { this.keepingAlive = false; this.keepAliveAudio.pause(); this.metaLabel = null; }
-    this.trainResume();
+        this.freshStart = true;
+        this.endKeepAlive();
+        this.trainResume();
         if (this.book) this.book.pausedAt = null;
         this.updatePositionState();
         this.emit();
@@ -621,6 +627,8 @@ export class Reader extends EventTarget {
     // Already going (e.g. a headphone "play" sent twice): don't start the sentence again.
     if (this.playing && (this.mode() !== 'neural' || this.waiting || !this.audio.paused)) return;
     this.pausedBy = null;
+    this.freshStart = true;
+    this.endKeepAlive();
     this.trainResume();
     if (this.mode() === 'neural') this.unlockAudio();
     if (!/Downloading|Loading/.test(this.status)) this.status = '';
@@ -735,6 +743,7 @@ export class Reader extends EventTarget {
   }
 
   playSegment(seg, sentence) {
+    if (this.waiting) this.freshStart = true; // after a wait, not when moving on from the piece before
     this.current = seg;
     this.playGen = this.gen; // audio events from before a jump are ignored (see onTime / onEnded)
     this.setPos(seg.page, sentence);
@@ -1479,6 +1488,14 @@ export class Reader extends EventTarget {
       }).catch(() => {});
       try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
     } catch {}
+  }
+
+  /** Reading starts: its own sound keeps the app running from now on. */
+  endKeepAlive() {
+    if (!this.keepingAlive) return;
+    this.keepingAlive = false;
+    this.keepAliveAudio.pause();
+    this.metaLabel = null;
   }
 
   stopKeepAlive(chimeFirst = false) {
