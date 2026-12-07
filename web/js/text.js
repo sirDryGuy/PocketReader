@@ -304,3 +304,20 @@ export function dialogueParts(content, i) {
   }
   return out.map((p) => ({ text: p.text.trim(), quote: p.quote })).filter((p) => p.text);
 }
+
+/**
+ * "Skip the clutter" for papers and non-fiction: what the voice leaves out. Citations like [12] or
+ * (Smith, 2019), footnote numbers stuck to words, web addresses, and figure or table captions
+ * (the whole sentence). Only the speech changes, never the book's text.
+ */
+export function withoutClutter(s) {
+  if (/^\s*(fig\.|figure|table|chart|source:|photo:|image:)\s*\d*/i.test(s) && s.length < 400) return '';
+  return s
+    .replace(/(https?:\/\/|www\.)[^\s,;)]+?(?=[.,;:!?)]*(\s|$))/gi, 'a link')
+    .replace(/\s*\[\s*\d+(?:\s*[,;–-]\s*\d+)*\s*\]/g, '')
+    .replace(/\s*\((?:see\s+)?(?:[A-Z][\p{L}'’-]+(?:\s+(?:et al\.?|and|&)\s*(?:[A-Z][\p{L}'’-]+)?)?,?\s+(?:\d{4}[a-z]?|n\.d\.)(?:,\s*(?:p|pp)\.\s*[\d–-]+)?(?:;\s*)?)+\)/gu, '')
+    .replace(/[¹²³⁰⁴-⁹]+/g, '')
+    .replace(/(\p{Ll}{3,}[.,;:!?”"’)]?)\d{1,3}(?=\s|$)/gu, '$1')
+    .replace(/\s+([.,;:!?])/g, '$1')
+    .replace(/\s{2,}/g, ' ');
+}

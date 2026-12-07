@@ -9,7 +9,8 @@
 
 import * as db from './db.js';
 import { pageText } from './books.js';
-import { pageContent, sentenceText, speakable, dialogueParts } from './text.js';
+import { pageContent, sentenceText, speakable, dialogueParts, withoutClutter } from './text.js';
+import { trimSilence, boostVoice, chime } from './audio-tweaks.js';
 import { voiceById, voicesIn, SYSTEM_VOICE, DEFAULT_VOICE } from './voices.js';
 import { chapterAt, pageAllowed } from './chapters.js';
 import { TTSWorker, Mp3Stream, MP3_DELAY, silentWavURL, wavURL, settings, saveSettings } from './voice-engine.js';
@@ -57,18 +58,33 @@ export class Reader extends EventTarget {
     document.body.appendChild(this.audio);
     this.unlocked = false;
     this.audio.addEventListener('timeupdate', () => this.onTime());
+    this.playingSince = 0; // when the voice last started (or carried on) playing
+    this.audio.addEventListener('playing', () => { this.playingSince = Date.now(); });
     this.audio.addEventListener('ended', () => this.onEnded());
     this.audio.addEventListener('pause', () => {
-      // Paused by the system (e.g. a phone call or another app's audio).
+      // Paused by the phone itself: headphones or AirPods disconnected, a phone call, another app's audio.
       if (this.playing && !this.switching && !this.waiting && !this.audio.ended && this.mode() === 'neural' &&
           this.current && this.audio.getAttribute('src') === this.current.url) {
+        this.notePause();
         this.playing = false;
+        this.pausedBy = 'phone';
+        this.status = 'Paused: headphones disconnected, a call, or another app’s sound. Tap play to carry on.';
+        this.savePosition();
+        this.updatePositionState();
         this.emit();
         this.emit('interrupted');
       }
     });
     this.audio.addEventListener('play', () => {
-      if (!this.playing && this.current && this.mode() === 'neural') { this.playing = true; this.emit(); this.pump(); }
+      // Started again by the phone (not through play()): carry on as if play was tapped.
+      if (!this.playing && this.current && this.mode() === 'neural' && this.audio.getAttribute('src') === this.current.url) {
+        this.playing = true;
+        this.pausedBy = null;
+        if (this.book) this.book.pausedAt = null;
+        this.updatePositionState();
+        this.emit();
+        this.pump();
+      }
     });
     this.setupMediaSession();
     setInterval(() => this.checkSleep(), 1000);
@@ -169,9 +185,40 @@ export class Reader extends EventTarget {
     db.put('books', this.book).catch(() => {});
   }
 
-  async goTo(page, sentence = 0) {
+  // ---------- Undo a jump ----------
+  // Each book keeps the last places jumped away from (search, chapters, the timeline, marks), so a
+  // slip of the slider never loses the place.
+
+  /** Notes the place being left, if the jump is a real one (another page, or a few sentences away). */
+  recordJump(toPage, toSentence) {
+    const b = this.book;
+    if (!b || (toPage === this.page && Math.abs(toSentence - this.sentence) <= 3)) return;
+    const from = { page: this.page, sentence: this.sentence, at: Date.now() };
+    const list = (b.jumps ||= []);
+    const last = list[list.length - 1];
+    if (last && last.page === from.page && Math.abs(last.sentence - from.sentence) <= 3) list.pop();
+    list.push(from);
+    if (list.length > 12) list.splice(0, list.length - 12);
+    this.lastJump = from;
+    this.lastJumpTo = { page: toPage, sentence: toSentence };
+    this.emit('jumped');
+  }
+
+  /** Back to the place before the last jump (or a given earlier one). Undoing again comes back here. */
+  async undoJump(to = null) {
+    const list = this.book?.jumps;
+    if (!list?.length) return;
+    const i = to ? list.indexOf(to) : list.length - 1;
+    if (i < 0) return;
+    const [target] = list.splice(i, 1);
+    this.recordJump(target.page, target.sentence);
+    await this.goTo(target.page, target.sentence, false);
+  }
+
+  async goTo(page, sentence = 0, record = true) {
     if (!this.book) return;
     page = Math.max(0, Math.min(this.book.pageCount - 1, page));
+    if (record) this.recordJump(page, sentence);
     const wasPlaying = this.playing;
     this.gen++;
     if (wasPlaying && this.mode() === 'neural') {
@@ -200,7 +247,7 @@ export class Reader extends EventTarget {
     while (s < 0 && page > 0) { page--; c = await this.content(page); s = c.sentences.length + s; }
     while (s >= c.sentences.length && page < this.book.pageCount - 1) { s -= c.sentences.length; page++; c = await this.content(page); }
     s = Math.max(0, Math.min(s, c.sentences.length - 1));
-    if (page !== this.page) return this.goTo(page, s);
+    if (page !== this.page) return this.goTo(page, s, false);
     this.gen++;
     this.sentence = s;
     this.emit();
@@ -209,6 +256,7 @@ export class Reader extends EventTarget {
   }
 
   tapSentence(i) {
+    this.recordJump(this.page, i);
     if (this.playing) { this.gen++; this.sentence = i; this.emit(); this.startAt(this.page, i); }
     else { this.sentence = i; this.emit(); this.savePosition(); }
   }
@@ -223,10 +271,24 @@ export class Reader extends EventTarget {
     if (!this.pumping) this.refreshReady().catch(() => {});
   }
 
+  // ---------- Bedtime ----------
+
+  /** Bedtime mode is on now: always, or in the evening (9 pm to 6 am). */
+  bedtimeNow() {
+    const b = settings().bedtime;
+    if (b === 'on') return true;
+    if (b !== 'evening') return false;
+    const h = new Date().getHours();
+    return h >= 21 || h < 6;
+  }
+
+  /** The speed audio actually plays at: a little slower at bedtime. */
+  playRate() { return this.rate * (this.bedtimeNow() ? 0.9 : 1); }
+
   useRate(r) {
     this.rate = r;
-    this.audio.defaultPlaybackRate = r;
-    this.audio.playbackRate = r;
+    this.audio.defaultPlaybackRate = this.playRate();
+    this.audio.playbackRate = this.playRate();
     if (this.mode() === 'system' && this.playing) this.startAt(this.page, this.sentence);
     this.updatePositionState();
     this.emit();
@@ -360,11 +422,19 @@ export class Reader extends EventTarget {
   /** Must be called from a tap: it unlocks audio on iOS. */
   play() {
     if (!this.book) return;
+    // Already going (e.g. a headphone "play" sent twice): don't start the sentence again.
+    if (this.playing && (this.mode() !== 'neural' || this.waiting || !this.audio.paused)) return;
+    this.pausedBy = null;
     if (this.mode() === 'neural') this.unlockAudio();
     if (!/Downloading|Loading/.test(this.status)) this.status = '';
     this.playing = true;
     if (this.book.shelf === 'want') this.book.shelf = 'reading';
     this.emit();
+    // Bedtime: the sleep timer starts by itself if none is set.
+    if (this.bedtimeNow() && !this.sleepEnd && !this.sleepAtPageEnd && !this.sleepAtChapterEnd) {
+      this.setSleep(settings().bedtimeSleep || 30);
+      this.emit('bedtime');
+    }
     const back = this.rewindAmount();
     this.book.pausedAt = null;
     if (!back) return this.startAt(this.page, this.sentence);
@@ -399,13 +469,17 @@ export class Reader extends EventTarget {
     return { page, sentence: Math.max(0, s) };
   }
 
-  pause() {
-    if (this.playing && this.book) {
-      // Remembered for smart rewind (and kept if the app is closed).
-      this.book.pausedAt = Date.now();
-      this.book.pausedPage = this.page;
-      this.book.pausedSentence = this.sentence;
-    }
+  /** Remembered for smart rewind (and kept if the app is closed). */
+  notePause() {
+    if (!this.playing || !this.book) return;
+    this.book.pausedAt = Date.now();
+    this.book.pausedPage = this.page;
+    this.book.pausedSentence = this.sentence;
+  }
+
+  pause(by = 'you') {
+    this.notePause();
+    if (this.playing) this.pausedBy = by;
     this.playing = false;
     if (!this.sleepEnd) this.setVolume(1);
     if (this.buildTarget) { this.buildTarget = 0; this.releaseWakeLock(); }
@@ -482,9 +556,9 @@ export class Reader extends EventTarget {
       }
     } else seek();
     this.audio.defaultPlaybackRate = this.rate;
-    this.audio.playbackRate = this.rate;
+    this.audio.playbackRate = this.playRate();
     const p = this.audio.play();
-    if (p) p.then(() => { this.switching = false; this.audio.playbackRate = this.rate; })
+    if (p) p.then(() => { this.switching = false; this.audio.playbackRate = this.playRate(); })
       .catch((err) => {
         this.switching = false;
         if (err && err.name === 'NotAllowedError') { this.playing = false; this.setStatus('Tap play to continue.'); }
@@ -850,6 +924,11 @@ export class Reader extends EventTarget {
     if (this.waiting && page === this.page) this.setStatus('Preparing audio…');
     const starts = [], ends = [];
     let total = 0, rate = 0, chars = 0, busy = 0, made = 0;
+    // Listening options (changing one deletes the audio made so far, so it's made again with it).
+    const opt = settings();
+    const gapScale = opt.shortPauses ? 0.45 : 1;
+    const chapter = opt.chapterChime && from === 0 ? (book.chapters || []).find((ch) => ch.page === page && !(ch.page === 0 && ch.title === 'Beginning')) : null;
+    let captionRest = false; // "Figure 3." was its own sentence: its caption text follows
     let mp3 = null;
     const abandon = () => { mp3?.cancel(); };
     try {
@@ -862,23 +941,46 @@ export class Reader extends EventTarget {
         // The sentence, or its narration and dialogue parts in two voices, one after the other.
         const parts = tts2 ? dialogueParts(c, i) : [{ text: sentenceText(c, i), quote: false }];
         const pcms = [];
+        // A new chapter: a chime, then its title (unless the page starts with it anyway).
+        let title = null;
+        if (chapter && i === 0) {
+          const first = speakable(sentenceText(c, 0)).toLowerCase();
+          const t = speakable(chapter.title || '');
+          if (t && !first.startsWith(t.toLowerCase().slice(0, 12))) title = t;
+          parts.unshift({ text: title || '', quote: false, chime: true });
+        }
         for (const part of parts) {
-          const text = speakable(part.text);
+          if (part.chime) {
+            if (!part.text) { pcms.push('chime'); continue; }
+          }
+          let text = opt.skipClutter && !part.chime ? withoutClutter(speakable(part.text)) : speakable(part.text);
+          if (opt.skipClutter && !part.chime) {
+            const raw = speakable(part.text);
+            if (captionRest && raw.length < 250) text = '';
+            captionRest = /^(fig\.?|figure|table|chart|plate|map)\s*\d+[a-z]?[.:]?$/i.test(raw.trim());
+          }
           chars += text.length;
           if (!/[\p{L}\p{N}]/u.test(text)) continue;
           const t0 = performance.now();
           const out = await (part.quote && tts2 ? tts2 : tts).speak(text);
           busy += (performance.now() - t0) / 1000;
           if (!rate) rate = out.sampleRate;
-          const p = out.sampleRate === rate ? out.pcm : resample(out.pcm, out.sampleRate, rate);
+          let p = out.sampleRate === rate ? out.pcm : resample(out.pcm, out.sampleRate, rate);
+          if (opt.shortPauses) p = trimSilence(p, rate);
+          if (opt.voiceBoost) p = boostVoice(p, rate);
           made += p.length / rate;
+          if (part.chime) pcms.push('chime');
           pcms.push(p);
+          if (part.chime) pcms.push(new Float32Array(Math.round(rate * 0.6))); // a pause after the title
         }
         if (!rate) rate = 22050;
         if (!mp3) mp3 = new Mp3Stream(rate);
-        for (const p of pcms) { mp3.push(p); total += p.length; }
+        for (let p of pcms) {
+          if (p === 'chime') { p = chime(rate); const pause = new Float32Array(Math.round(rate * 0.3)); mp3.push(p); mp3.push(pause); total += p.length + pause.length; continue; }
+          mp3.push(p); total += p.length;
+        }
         ends.push(total / rate + MP3_DELAY);
-        const gap = Math.round(rate * (i === n - 1 ? PAGE_GAP : c.paragraphEnds.has(i) ? PARAGRAPH_GAP : SENTENCE_GAP));
+        const gap = Math.round(rate * gapScale * (i === n - 1 ? PAGE_GAP : c.paragraphEnds.has(i) ? PARAGRAPH_GAP : SENTENCE_GAP));
         mp3.silence(gap); total += gap;
       }
     } catch (err) {
@@ -1055,7 +1157,7 @@ export class Reader extends EventTarget {
     const u = new SpeechSynthesisUtterance(speakable(sentenceText(c, this.sentence)));
     const v = this.systemVoice();
     if (v) { u.voice = v; u.lang = v.lang; }
-    u.rate = Math.min(2, this.rate);
+    u.rate = Math.min(2, this.playRate());
     const spoken = u.text, page = this.page, sentence = this.sentence;
     this.systemWord = null;
     u.onboundary = (e) => {
@@ -1085,8 +1187,11 @@ export class Reader extends EventTarget {
     const ms = navigator.mediaSession;
     if (!ms) return;
     const set = (a, f) => { try { ms.setActionHandler(a, f); } catch {} };
-    set('play', () => this.play());
-    set('pause', () => this.pause());
+    // AirPods send these too: "pause" when one is taken out, "play" when it's put back in
+    // (with Automatic Ear Detection on). Headphone buttons and the lock screen use them as well.
+    set('play', () => { this.play(); this.emit('remote-play'); });
+    set('pause', () => this.pause('headphones'));
+    set('stop', () => this.pause('headphones'));
     set('seekto', (d) => {
       if (this.current && d?.seekTime != null) { this.audio.currentTime = d.seekTime; this.onTime(); this.updatePositionState(); }
     });
