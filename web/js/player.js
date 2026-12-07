@@ -11,8 +11,10 @@ import * as db from './db.js';
 import { pageText } from './books.js';
 import { pageContent, sentenceText, speakable, dialogueParts, withoutClutter } from './text.js';
 import { trimSilence, boostVoice, chime } from './audio-tweaks.js';
+import { trainSettings, trainProgress, saveTrainProgress, trainingSpeed, trainedTimeFor, dayStart } from './training.js';
 import { voiceById, voicesIn, SYSTEM_VOICE, DEFAULT_VOICE } from './voices.js';
 import { chapterAt, pageAllowed } from './chapters.js';
+import { findMatter } from './matter.js';
 import { TTSWorker, Mp3Stream, MP3_DELAY, silentWavURL, wavURL, settings, saveSettings } from './voice-engine.js';
 
 const SENTENCE_GAP = 0.12;   // seconds of silence after a sentence
@@ -80,6 +82,7 @@ export class Reader extends EventTarget {
       if (!this.playing && this.current && this.mode() === 'neural' && this.audio.getAttribute('src') === this.current.url) {
         this.playing = true;
         this.pausedBy = null;
+    this.trainResume();
         if (this.book) this.book.pausedAt = null;
         this.updatePositionState();
         this.emit();
@@ -87,7 +90,10 @@ export class Reader extends EventTarget {
       }
     });
     this.setupMediaSession();
-    setInterval(() => this.checkSleep(), 1000);
+    this.trainRate = null;     // the speed training's speed now (null when it's off)
+    this.lastTrainTick = Date.now();
+    this.trainStep();
+    setInterval(() => { this.checkSleep(); this.trainStep(); }, 1000);
   }
 
   mode() { return this.voiceId === SYSTEM_VOICE ? 'system' : 'neural'; }
@@ -120,6 +126,18 @@ export class Reader extends EventTarget {
     this.sleepAtPageEnd = false;
     this.sleepAtChapterEnd = false;
     this.cancelSleep();
+    this.loop = null;
+    // Front and back matter, looked for once. A new book starts at its real beginning.
+    if (!book.matterChecked) {
+      book.matterChecked = true;
+      const firstTime = !book.opened && !book.page && !book.sentence;
+      try {
+        const m = await findMatter(book, (p) => pageText(book, p, false));
+        if (m) book.matter = { ...m, on: true };
+      } catch {}
+      if (this.book !== book) return;
+      if (firstTime && book.matter?.on) this.page = book.matter.start;
+    }
     // Each book keeps the voice and speed it was last listened to with (others use the last ones chosen).
     const s = settings();
     let voice = book.voiceId || s.voice || DEFAULT_VOICE;
@@ -218,6 +236,8 @@ export class Reader extends EventTarget {
   async goTo(page, sentence = 0, record = true) {
     if (!this.book) return;
     page = Math.max(0, Math.min(this.book.pageCount - 1, page));
+    const L = this.loop;
+    if (L && (page !== L.page || sentence < L.from || sentence > L.to)) this.stopRepeat(); // moved away from the passage
     if (record) this.recordJump(page, sentence);
     const wasPlaying = this.playing;
     this.gen++;
@@ -256,6 +276,8 @@ export class Reader extends EventTarget {
   }
 
   tapSentence(i) {
+    const L = this.loop;
+    if (L && (this.page !== L.page || i < L.from || i > L.to)) this.stopRepeat();
     this.recordJump(this.page, i);
     if (this.playing) { this.gen++; this.sentence = i; this.emit(); this.startAt(this.page, i); }
     else { this.sentence = i; this.emit(); this.savePosition(); }
@@ -282,13 +304,168 @@ export class Reader extends EventTarget {
     return h >= 21 || h < 6;
   }
 
-  /** The speed audio actually plays at: a little slower at bedtime. */
-  playRate() { return this.rate * (this.bedtimeNow() ? 0.9 : 1); }
+  /** The speed audio actually plays at: the chosen speed (or speed training's), a little slower at bedtime. */
+  playRate() { return (this.trainRate ?? this.rate) * this.rateFactor(); }
+
+  /** What changes the speed besides the chosen one: bedtime, and repeating a passage slower each time. */
+  rateFactor() { return (this.bedtimeNow() ? 0.9 : 1) * (this.loop?.factor || 1); }
+
+  /** Puts the current speed into the audio (and the lock screen). */
+  applyRate() {
+    const r = this.playRate();
+    this.audio.defaultPlaybackRate = r;
+    if (Math.abs(this.audio.playbackRate - r) > 0.001) this.audio.playbackRate = r;
+    this.updatePositionState();
+  }
+
+  // ---------- Repeating a passage ----------
+
+  /**
+   * Repeats sentences `from`..`to` of `page`: `times` in all (Infinity = until stopped), each time a
+   * little slower if `slower`. Starts at the beginning of the passage.
+   */
+  repeat(page, from, to, times, slower = false) {
+    this.loop = { page, from, to, times, round: 1, slower, factor: 1 };
+    this.applyRate();
+    this.emit('loop');
+    this.goTo(page, from, false);
+    if (!this.playing) this.play();
+  }
+
+  /** Called at the end of the passage: again, or carry on. */
+  loopAgain() {
+    const L = this.loop;
+    if (!L) return;
+    if (L.round >= L.times) {
+      // Done: carry on after the passage.
+      this.stopRepeat();
+      return this.nextPos(L.page, L.to).then((next) => {
+        if (next) this.goTo(next.page, next.sentence, false);
+        else this.finishedOrStopped(L.page, null);
+      });
+    }
+    L.round++;
+    if (L.slower) L.factor = Math.max(0.6, Math.round((L.factor - 0.1) * 100) / 100);
+    this.applyRate();
+    this.emit('loop');
+    this.goTo(L.page, L.from, false);
+  }
+
+  stopRepeat() {
+    if (!this.loop) return;
+    this.loop = null;
+    this.applyRate();
+    this.emit('loop');
+    this.emit();
+  }
+
+  // ---------- Fixing a page's text ----------
+
+  /** Replaces a page's text (keeping the original once, to undo), and remakes only that page's audio. */
+  async replacePageText(page, text) {
+    const book = this.book;
+    const key = `${book.id}:${page}`;
+    const old = await pageText(book, page);
+    if (old === text) return false;
+    if (typeof (await db.get('texts', key + ':orig')) !== 'string') await db.put('texts', old, key + ':orig');
+    await db.put('texts', text, key);
+    book.fixed = [...new Set([...(book.fixed || []), page])].sort((a, b) => a - b);
+    this.savePosition();
+    await this.pageChanged(page);
+    return true;
+  }
+
+  /** Puts a page's original text back. */
+  async restorePageText(page) {
+    const book = this.book;
+    const key = `${book.id}:${page}`;
+    const orig = await db.get('texts', key + ':orig');
+    if (typeof orig !== 'string') return false;
+    await db.put('texts', orig, key);
+    await db.del('texts', key + ':orig');
+    book.fixed = (book.fixed || []).filter((p) => p !== page);
+    this.savePosition();
+    await this.pageChanged(page);
+    return true;
+  }
+
+  async hasOriginalText(page) {
+    return typeof (await db.get('texts', `${this.book.id}:${page}:orig`)) === 'string';
+  }
+
+  /** Forgets a page's text and audio (in every voice) after its text changed. */
+  async pageChanged(page) {
+    const book = this.book;
+    const wasPlaying = this.playing && this.page === page;
+    if (wasPlaying) this.pause('you');
+    this.contents.delete(page);
+    this.meta.delete(page);
+    for (const [k, seg] of this.segments) if (seg.page === page) { if (seg.url) URL.revokeObjectURL(seg.url); this.segments.delete(k); }
+    if (this.current?.page === page) this.current = null;
+    try {
+      for (const k of await db.keys('audio')) {
+        const [, id, p] = String(k).split(':');
+        if (id === book.id && Number(p) === page) await db.del('audio', k);
+      }
+    } catch {}
+    const c = await this.content(page);
+    if (this.page === page && this.sentence >= c.sentences.length) this.sentence = Math.max(0, c.sentences.length - 1);
+    this.emit('page');
+    this.emit();
+    this.emit('ready');
+    if (wasPlaying) this.play();
+  }
+
+  // ---------- Speed training ----------
+
+  /** Every second: counts listening time and moves the speed along. */
+  trainStep() {
+    const t = trainSettings();
+    const now = Date.now();
+    const dt = Math.min(5, (now - this.lastTrainTick) / 1000);
+    this.lastTrainTick = now;
+    if (!t.on) {
+      if (this.trainRate != null) { this.trainRate = null; this.applyRate(); this.emit(); }
+      return;
+    }
+    const p = trainProgress();
+    const listening = this.playing && !this.waiting && (this.mode() === 'system' || !this.audio.paused);
+    if (listening) {
+      p.secs += dt;
+      p.lastAt = now;
+      if (!p.startDay) p.startDay = dayStart(now);
+      saveTrainProgress(p);
+    }
+    const r = trainingSpeed(t, p, now);
+    if (this.trainRate == null || Math.abs(r - this.trainRate) >= 0.005) {
+      const before = this.trainRate;
+      this.trainRate = r;
+      this.applyRate();
+      this.emit();
+      if (before != null && r === t.to && before !== t.to) this.emit('trained');
+    }
+  }
+
+  /** Called on play: a long enough break starts the training slow again. */
+  trainResume() {
+    const t = trainSettings();
+    if (!t.on) return;
+    const p = trainProgress();
+    const now = Date.now();
+    if (t.unit === 'min' && t.breakMins > 0 && p.lastAt && now - p.lastAt > t.breakMins * 60000 && p.secs > 0) {
+      p.secs = 0;
+      saveTrainProgress(p);
+      this.emit('train-restart');
+    }
+    if (!p.startDay) saveTrainProgress({ ...p, startDay: dayStart(now) });
+    this.lastTrainTick = now;
+    this.trainRate = null;
+    this.trainStep();
+  }
 
   useRate(r) {
     this.rate = r;
-    this.audio.defaultPlaybackRate = this.playRate();
-    this.audio.playbackRate = this.playRate();
+    this.applyRate();
     if (this.mode() === 'system' && this.playing) this.startAt(this.page, this.sentence);
     this.updatePositionState();
     this.emit();
@@ -425,6 +602,7 @@ export class Reader extends EventTarget {
     // Already going (e.g. a headphone "play" sent twice): don't start the sentence again.
     if (this.playing && (this.mode() !== 'neural' || this.waiting || !this.audio.paused)) return;
     this.pausedBy = null;
+    this.trainResume();
     if (this.mode() === 'neural') this.unlockAudio();
     if (!/Downloading|Loading/.test(this.status)) this.status = '';
     this.playing = true;
@@ -555,7 +733,7 @@ export class Reader extends EventTarget {
         }, { once: true });
       }
     } else seek();
-    this.audio.defaultPlaybackRate = this.rate;
+    this.audio.defaultPlaybackRate = this.playRate();
     this.audio.playbackRate = this.playRate();
     const p = this.audio.play();
     if (p) p.then(() => { this.switching = false; this.audio.playbackRate = this.playRate(); })
@@ -580,6 +758,8 @@ export class Reader extends EventTarget {
     while (i + 1 < seg.starts.length && seg.starts[i + 1] <= t + 0.03) i++;
     const s = seg.from + i;
     if (s !== this.sentence || seg.page !== this.page) {
+      const L = this.loop;
+      if (L && (seg.page > L.page || (seg.page === L.page && s > L.to))) { this.loopAgain(); return; }
       if (this.sleepFinishing) {
         // Ends where the sentence ends: the next one isn't read (and is where reading picks up).
         this.page = seg.page;
@@ -597,6 +777,8 @@ export class Reader extends EventTarget {
     const seg = this.current;
     if (!seg || !this.playing || this.mode() !== 'neural' || this.playGen !== this.gen) return;
     const gen = this.gen;
+    const L = this.loop;
+    if (L && seg.page === L.page && seg.to >= L.to && seg.from <= L.to) { this.loopAgain(); return; }
     const next = await this.nextPos(seg.page, seg.to);
     if (this.sleepFinishing && gen === this.gen) {
       if (next) { this.page = next.page; this.sentence = next.sentence; this.emit('page'); }
@@ -795,7 +977,7 @@ export class Reader extends EventTarget {
       const seg = await this.findSegment(pos.page, pos.sentence, false);
       if (!seg) return { secs, audio, gap: pos };
       const startT = first && this.current === seg ? this.audio.currentTime : seg.starts[pos.sentence - seg.from] || 0;
-      secs += (seg.duration - startT) / this.rate;
+      secs += (seg.duration - startT) / this.playRate();
       audio += seg.duration - startT;
       first = false;
       if (this.stopPage() != null && seg.page + 1 >= this.stopPage()) return { secs, audio, gap: null };
@@ -808,7 +990,7 @@ export class Reader extends EventTarget {
 
   /** Seconds of audio (at normal speed) the app tries to have ready ahead right now. */
   readyGoal() {
-    return Math.max(this.prepareTarget, this.buildTarget) || AHEAD_PLAYING * this.rate;
+    return Math.max(this.prepareTarget, this.buildTarget) || AHEAD_PLAYING * this.fastestRate();
   }
 
   /** Works out how much audio is ready ahead (e.g. after moving), without making any. */
@@ -836,7 +1018,7 @@ export class Reader extends EventTarget {
         const book = this.book;
         const { secs, audio, gap } = await this.readyAhead();
         // Targets are in seconds of audio (at normal speed).
-        const target = Math.max(this.prepareTarget, this.buildTarget, this.playing ? AHEAD_PLAYING * this.rate : 0);
+        const target = Math.max(this.prepareTarget, this.buildTarget, this.playing ? AHEAD_PLAYING * this.fastestRate() : 0);
         this.readySecs = secs;
         this.readyAudio = audio;
         this.readyToEnd = !gap;
@@ -1047,7 +1229,11 @@ export class Reader extends EventTarget {
 
   /** Rough characters per page in this book, from the pages read so far. */
   avgPageChars() {
-    const known = [...this.contents.values()].filter((x) => x.sentences.length);
+    let known = [...this.contents.values()].filter((x) => x.sentences.length);
+    // A page with just a chapter heading says little about the rest.
+    const full = known.filter((x) => x.text.length >= 300);
+    if (full.length) known = full;
+    else if (known.length && known.every((x) => x.text.length < 60)) return 1800;
     return known.length ? known.reduce((s, x) => s + x.text.length, 0) / known.length : 1800;
   }
 
@@ -1060,7 +1246,7 @@ export class Reader extends EventTarget {
    */
   async headStartPlan() {
     const { audio } = await this.readyAhead();
-    const R = this.speedOfMaking(), S = this.rate;
+    const R = this.speedOfMaking(), S = this.fastestRate();
     const scopeAudio = this.audioFor(this.charsLeft());
     // Playback never catches up if (head start) ≥ total × (1 − R/S).
     const need = S > R ? Math.min(scopeAudio, scopeAudio * (1 - R / S) * 1.1 + 20) : Math.min(scopeAudio, 15);
@@ -1166,6 +1352,7 @@ export class Reader extends EventTarget {
     };
     u.onend = () => {
       if (gen !== this.gen || !this.playing) return;
+      if (this.loop && this.page === this.loop.page && this.sentence >= this.loop.to) { this.loopAgain(); return; }
       this.sentence++;
       if (this.sleepFinishing) { this.savePosition(); this.sleepStopped(); return; }
       if (this.sentence < c.sentences.length) this.emit();
@@ -1196,7 +1383,9 @@ export class Reader extends EventTarget {
       if (this.current && d?.seekTime != null) { this.audio.currentTime = d.seekTime; this.onTime(); this.updatePositionState(); }
     });
     const mode = this.skipMode();
-    const step = (dir) => (mode === 'chapter' ? this.jumpChapter(dir) : mode === 'sentence' ? this.jumpSentence(dir) : this.skip(dir * 15));
+    // Bookmark mode: "next" (an AirPods double-tap) bookmarks the spot; "previous" goes back a sentence.
+    const step = (dir) => (mode === 'bookmark' ? (dir > 0 ? this.emit('remote-bookmark') : this.jumpSentence(-1))
+      : mode === 'chapter' ? this.jumpChapter(dir) : mode === 'sentence' ? this.jumpSentence(dir) : this.skip(dir * 15));
     // iPhones show either the 15-second buttons or the track buttons; only one pair is set.
     if (mode === 'time') {
       set('seekbackward', (d) => this.skip(-(d?.seekOffset || 15)));
@@ -1213,7 +1402,7 @@ export class Reader extends EventTarget {
 
   skipMode() {
     const m = settings().skipMode;
-    return ['time', 'sentence', 'chapter'].includes(m) ? m : 'time';
+    return ['time', 'sentence', 'chapter', 'bookmark'].includes(m) ? m : 'time';
   }
 
   setSkipMode(m) {
@@ -1279,7 +1468,7 @@ export class Reader extends EventTarget {
       ms.setPositionState({
         duration: this.current.duration,
         position: Math.min(this.current.duration, this.audio.currentTime || 0),
-        playbackRate: this.rate,
+        playbackRate: this.playRate(),
       });
     } catch {}
   }
@@ -1289,7 +1478,20 @@ export class Reader extends EventTarget {
   /** Rough seconds left in the book (or to the stop page) at the current speed. */
   secondsLeft() {
     if (!this.book) return 0;
-    return this.charsLeft() / this.charsPerSecond / this.rate;
+    return this.timeFor(this.charsLeft());
+  }
+
+  /** Seconds of listening for `chars` characters from here, at the speed it will be (with speed training's speed-up). */
+  timeFor(chars) {
+    const t = trainSettings();
+    if (t.on) return trainedTimeFor(chars, this.charsPerSecond, this.rateFactor(), t, trainProgress());
+    return chars / this.charsPerSecond / this.playRate();
+  }
+
+  /** The fastest speed coming up (for making audio far enough ahead). */
+  fastestRate() {
+    const t = trainSettings();
+    return Math.max(this.playRate(), t.on ? Math.max(t.from, t.to) * this.rateFactor() : 0);
   }
 
   /** Characters left from the current sentence to the end of what's chosen (estimated for unread pages). */

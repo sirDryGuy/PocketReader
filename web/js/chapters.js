@@ -154,6 +154,9 @@ export function chapterAt(book, page) {
 
 /** Whether `page` should be read, given the chapters the listener picked. */
 export function pageAllowed(book, page) {
+  // Front and back matter (cover, contents… index, notes), unless switched off for this book.
+  const m = book.matter;
+  if (m?.on && (page < m.start || page >= m.end)) return false;
   if (!book.selected || !book.chapters?.length) return true;
   const i = chapterAt(book, page);
   return i < 0 ? book.selected.includes(0) : book.selected.includes(i);

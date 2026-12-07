@@ -529,3 +529,21 @@ input[type=range] { width: 100%; accent-color: var(--accent); margin: 6px 0 8px;
 :root[data-bedtime] .page-text { opacity: .78; }
 :root[data-bedtime] .page-text .s.on { opacity: 1; }
 .chip.coll { border-style: dashed; }
+
+/* Speed training */
+.sheet .train-summary { margin: 4px 0 6px; color: var(--text); font-size: 15px; }
+.train-graph { margin: 0 0 6px; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; padding: 4px 0; }
+.train-graph svg { display: block; }
+.seg-value.wide { min-width: 72px; }
+.wide-btn { width: 100%; margin: 6px 0 4px; }
+#speed-btn.on { color: var(--accent); border-color: var(--accent); }
+#notice { position: fixed; left: 50%; top: calc(env(safe-area-inset-top) + 64px); transform: translate(-50%, -12px); z-index: 60;
+  max-width: calc(100% - 32px); padding: 10px 16px; border-radius: 999px; background: var(--text); color: var(--surface);
+  font-size: 15px; box-shadow: 0 6px 24px rgba(0,0,0,.25); opacity: 0; pointer-events: none; transition: opacity .25s, transform .25s; text-align: center; }
+#notice.show { opacity: 1; transform: translate(-50%, 0); }
+.loop-pill { gap: 8px; padding: 9px 12px 9px 16px; background: var(--accent); color: #fff; }
+.goal-ring { margin-left: auto; margin-right: 4px; width: 40px; height: 40px; border: 0; background: none; padding: 4px; cursor: pointer; display: inline-grid; place-items: center; }
+.goal-ring.done text { fill: var(--accent); }
+.goal-box { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; margin-bottom: 14px; display: grid; gap: 8px; }
+.goal-box p { margin: 0; }
+.goal-box .seg-btn { justify-self: start; }
