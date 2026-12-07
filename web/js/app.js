@@ -20,6 +20,8 @@ import { define } from './lookup.js';
 import * as stats from './stats.js';
 import { makeBackup, readBackup, restore } from './backup.js';
 import { pronunciationFixes } from './text.js';
+import { quoteCard } from './quote.js';
+import { findNames } from './characters.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {
@@ -49,7 +51,10 @@ let look = { theme: 'auto', font: 'serif', size: 19, spacing: 'normal', focus: f
 try { look = { ...look, size: Number(localStorage.getItem('pr-font')) || 19, ...JSON.parse(localStorage.getItem(LOOK_KEY) || '{}') }; } catch {}
 function applyLook() {
   const root = document.documentElement;
-  if (look.theme === 'auto') delete root.dataset.theme; else root.dataset.theme = look.theme;
+  const bedtime = reader.bedtimeNow();
+  const theme = bedtime ? 'black' : look.theme;
+  if (theme === 'auto') delete root.dataset.theme; else root.dataset.theme = theme;
+  if (bedtime) root.dataset.bedtime = ''; else delete root.dataset.bedtime;
   if (look.font === 'serif') delete root.dataset.font; else root.dataset.font = look.font;
   if (look.focus) root.dataset.focus = ''; else delete root.dataset.focus;
   root.style.setProperty('--font-size', look.size + 'px');
@@ -57,15 +62,19 @@ function applyLook() {
   const bg = getComputedStyle(root).getPropertyValue('--bg').trim();
   for (const m of document.querySelectorAll('meta[name="theme-color"]')) {
     m.dataset.orig ||= m.content;
-    m.content = look.theme === 'auto' ? m.dataset.orig : bg || m.dataset.orig;
+    m.content = theme === 'auto' ? m.dataset.orig : bg || m.dataset.orig;
   }
 }
 function saveLook(patch) {
   Object.assign(look, patch);
   try { localStorage.setItem(LOOK_KEY, JSON.stringify(look)); } catch {}
   applyLook();
+// Bedtime mode can start or end while the app is open (in the evening setting).
+setInterval(() => { if (reader.bedtimeNow() !== ('bedtime' in document.documentElement.dataset)) applyLook(); }, 60000);
 }
 applyLook();
+// Bedtime mode can start or end while the app is open (in the evening setting).
+setInterval(() => { if (reader.bedtimeNow() !== ('bedtime' in document.documentElement.dataset)) applyLook(); }, 60000);
 
 // ---------------- Screens ----------------
 
@@ -207,20 +216,27 @@ async function renderLibrary() {
   // Shelves and order
   const counts = { all: all.length, reading: 0, want: 0, finished: 0 };
   for (const b of all) counts[shelfOf(b)]++;
-  if (!counts[libView.shelf]) libView.shelf = 'all';
+  if (!libView.shelf.startsWith('c:') && !counts[libView.shelf]) libView.shelf = 'all';
   const chips = $('#shelf-chips');
   chips.hidden = all.length < 2;
   chips.replaceChildren(...Object.entries(SHELVES).filter(([k]) => k === 'all' || counts[k]).map(([k, label]) =>
     el('button', { class: 'chip' + (libView.shelf === k ? ' on' : ''), onclick: () => { saveLibView({ shelf: k }); renderLibrary(); } }, `${label} ${counts[k]}`)));
   $('#sort-btn').hidden = all.length < 2;
   $('#sort-btn').textContent = `By ${SORTS[libView.sort].toLowerCase()}`;
-  let shown = libView.shelf === 'all' ? all : all.filter((b) => shelfOf(b) === libView.shelf);
+  // Collections (a series, or any group) get a chip too, after the shelves.
+  const colls = [...new Set(all.map((b) => b.collection).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  if (libView.shelf.startsWith('c:') && !colls.includes(libView.shelf.slice(2))) libView.shelf = 'all';
+  chips.append(...colls.map((c) => el('button', { class: 'chip coll' + (libView.shelf === 'c:' + c ? ' on' : ''), onclick: () => { saveLibView({ shelf: 'c:' + c }); renderLibrary(); } },
+    `${c} ${all.filter((b) => b.collection === c).length}`)));
+  if (colls.length) chips.hidden = false;
+  const inColl = libView.shelf.startsWith('c:') ? libView.shelf.slice(2) : null;
+  let shown = libView.shelf === 'all' ? all : inColl ? inCollection(all, inColl) : all.filter((b) => shelfOf(b) === libView.shelf);
   // By title without "The" or "A"; by author's last name, with books that have no author last.
   const titleKey = (b) => b.title.replace(/^(the|a|an)\s+/i, '');
   const authorKey = (b) => (b.author || '').trim().split(/\s+/).pop();
   const cmp = (x, y) => x.localeCompare(y, undefined, { sensitivity: 'base', numeric: true });
-  if (libView.sort === 'title') shown = [...shown].sort((a, b) => cmp(titleKey(a), titleKey(b)));
-  else if (libView.sort === 'author') shown = [...shown].sort((a, b) => (!authorKey(a) - !authorKey(b)) || cmp(authorKey(a), authorKey(b)) || cmp(titleKey(a), titleKey(b)));
+  if (inColl) { /* a collection keeps its own order */ } else if (libView.sort === 'title') shown = [...shown].sort((a, b) => cmp(titleKey(a), titleKey(b)));
+  else if (libView.sort === 'author' && !inColl) shown = [...shown].sort((a, b) => (!authorKey(a) - !authorKey(b)) || cmp(authorKey(a), authorKey(b)) || cmp(titleKey(a), titleKey(b)));
   for (const b of shown) list.append(bookRow(b));
 
   renderDownloads();
@@ -229,6 +245,48 @@ async function renderLibrary() {
 }
 
 $('#sort-btn').addEventListener('click', () => sortMenu());
+/** A collection's books in order: their number in the series if set, then by title. */
+function inCollection(all, name) {
+  return all.filter((b) => b.collection === name).sort((a, b) =>
+    (a.seriesNo ?? 1e9) - (b.seriesNo ?? 1e9) || a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: 'base' }));
+}
+
+/** The next book in this book's collection that isn't finished yet, or null. */
+async function nextInCollection(b) {
+  if (!b.collection) return null;
+  const list = inCollection(await books.listBooks(), b.collection);
+  const i = list.findIndex((x) => x.id === b.id);
+  return list.slice(i + 1).find((x) => !x.finished) || null;
+}
+
+async function collectionMenu(b) {
+  const all = await books.listBooks();
+  const colls = [...new Set(all.map((x) => x.collection).filter(Boolean))].sort((a, c) => a.localeCompare(c));
+  const v = await sheet({
+    title: 'Collection',
+    text: 'Group books, like a series or a book club list. A collection plays in order: finishing one book offers the next.',
+    items: [
+      ...colls.map((c) => ({ label: c, value: 'c:' + c, check: b.collection === c })),
+      { label: 'New collection…', value: 'new' },
+      b.collection ? { label: 'Number in the series…', sub: b.seriesNo != null ? `Book ${b.seriesNo}` : 'Sets the order', value: 'num' } : null,
+      b.collection ? { label: 'Take out of the collection', value: 'none', danger: true } : null,
+    ],
+  });
+  if (!v) return;
+  if (v === 'new') {
+    const name = await sheet({ title: 'New collection', input: 'Name, e.g. Sherlock Holmes', inputValue: b.author || '', okLabel: 'Add' });
+    if (!name?.trim()) return;
+    b.collection = name.trim().slice(0, 60);
+  } else if (v === 'none') { b.collection = null; b.seriesNo = null; }
+  else if (v === 'num') {
+    const n = await sheet({ title: `Number in “${b.collection}”`, input: 'e.g. 2', inputType: 'number', inputValue: b.seriesNo ?? '', okLabel: 'Save' });
+    if (n == null) return;
+    b.seriesNo = n === '' ? null : Number(n);
+  } else b.collection = v.slice(2);
+  await books.saveBook(b);
+  renderLibrary();
+}
+
 async function sortMenu() {
   const v = await sheet({ title: 'Order books by', items: Object.entries(SORTS).map(([k, label]) => ({ label, value: k, check: libView.sort === k })) });
   if (v) { saveLibView({ sort: v }); renderLibrary(); }
@@ -242,6 +300,7 @@ async function bookMenu(b) {
     items: [
       { label: queued ? 'Remove from Up next' : 'Add to Up next', sub: queued ? null : 'Plays after the book you’re listening to ends', value: 'queue' },
       { label: 'Shelf…', sub: SHELVES[shelf], value: 'shelf' },
+      { label: 'Collection…', sub: b.collection ? `${b.collection}${b.seriesNo != null ? ` · book ${b.seriesNo}` : ''}` : 'A series, or any group of books', value: 'coll' },
       b.marks?.some((m) => m.highlight || m.note || m.bookmark) ? { label: 'Share highlights and notes…', value: 'export' } : null,
       { label: 'Rename', value: 'rename' },
       { label: 'Delete', value: 'delete', danger: true },
@@ -256,7 +315,8 @@ async function bookMenu(b) {
       await books.saveBook(b);
       renderLibrary();
     }
-  } else if (choice === 'export') shareMarks([b]);
+  } else if (choice === 'coll') collectionMenu(b);
+  else if (choice === 'export') shareMarks([b]);
   else if (choice === 'rename') {
     const name = await sheet({ title: 'Rename', input: 'Title', inputValue: b.title, okLabel: 'Save' });
     if (name && name.trim()) { b.title = name.trim(); await books.saveBook(b); renderLibrary(); }
@@ -415,6 +475,8 @@ $('#lib-menu-btn').addEventListener('click', async () => {
       ...voices.map((id) => ({ label: `Remove voice: ${voiceById(id).label}`, value: 'rm:' + id, danger: true })),
       { label: 'Check for updates', sub: `You have version ${APP_VERSION}`, value: 'update' },
       { label: 'Listening stats', value: 'stats' },
+      { label: 'Word list…', sub: 'Words you looked up, and a quiz', value: 'words' },
+      { label: 'Listening options…', sub: 'Voice boost, shorter pauses, chapter titles, bedtime', value: 'listen' },
       { label: 'Share all highlights and notes…', sub: 'One Markdown file for every book', value: 'marks' },
       { label: 'Back up my library', sub: 'Books, places, notes and settings in one file', value: 'backup' },
       { label: 'Restore from a backup…', value: 'restore', onTap: () => $('#pick-backup').click() },
@@ -427,6 +489,8 @@ $('#lib-menu-btn').addEventListener('click', async () => {
   if (!choice) return;
   if (choice === 'update') updateMenu();
   else if (choice === 'stats') openStats();
+  else if (choice === 'words') wordsMenu();
+  else if (choice === 'listen') listeningMenu();
   else if (choice === 'backup') backupLibrary();
   else if (choice === 'marks') shareMarks(null);
   else if (choice === 'pron') pronunciationMenu();
@@ -523,6 +587,7 @@ async function openBook(id) {
   showingImage = false;
   shownPage = -1;
   $('#page-text').replaceChildren(el('div', { class: 'empty' }, 'Loading…'));
+  $('#undo-jump').hidden = true;
   await reader.open(b);
   renderReader(true);
   checkReadySoon();
@@ -535,7 +600,10 @@ async function onBookFinished() {
   if (!b) return;
   upNext.remove(b.id);
   const all = await books.listBooks();
-  const nextId = upNext.get().find((id) => all.some((x) => x.id === id));
+  let nextId = upNext.get().find((id) => all.some((x) => x.id === id));
+  // Nothing queued, but the screen is locked and the book is part of a series: go on to the next.
+  const series = await nextInCollection(b);
+  if (!nextId && series && document.hidden) { upNext.add(series.id); nextId = series.id; }
   if (nextId) {
     const next = all.find((x) => x.id === nextId);
     setStatusFlash(`Finished. Up next: ${next.title}`);
@@ -552,6 +620,7 @@ async function onBookFinished() {
     title: `You finished “${b.title}”`,
     text: `That’s ${count === 1 ? 'your first book' : `${count} books`} finished with Pocket Reader.${stats.load().books[b.id] >= 60 ? ` You listened for ${fmtMins(stats.load().books[b.id])}.` : ''}`,
     items: [
+      series ? { label: `Next in ${b.collection}: ${series.title}`, sub: 'Start it now', value: 'series' } : null,
       { label: 'Find another free book', value: 'free' },
       { label: 'Back to the library', value: 'lib' },
       b.marks?.length ? { label: 'Share your highlights and notes…', value: 'export' } : null,
@@ -559,6 +628,7 @@ async function onBookFinished() {
     closeLabel: 'Stay here',
   });
   if (v === 'export') shareMarks([b]);
+  else if (v === 'series') { await openBook(series.id); reader.play(); }
   else if (v === 'free' || v === 'lib') {
     $('#back-btn').click();
     if (v === 'free') $('#free-btn').click();
@@ -715,12 +785,14 @@ async function sentenceMenu(span, x, y) {
       { label: m?.highlight ? 'Remove highlight' : 'Highlight', value: 'highlight' },
       { label: m?.note ? 'Edit note…' : 'Add a note…', sub: m?.note || null, value: 'note' },
       { label: 'Read from here', value: 'here' },
+      { label: 'Share as a picture…', sub: 'A quote card for Messages, Photos or social media', value: 'card' },
       { label: 'Copy', value: 'copy' },
     ],
   });
   span.classList.remove('pressed');
   if (!v || reader.book !== b) return;
-  if (v === 'lookup') return lookUp(word);
+  if (v === 'lookup') return lookUp(word, { text, page, i });
+  if (v === 'card') return shareQuote(b, text);
   if (v === 'here') { reader.tapSentence(i); if (!reader.playing) onPlayTap(); return; }
   if (v === 'copy') {
     try { await navigator.clipboard.writeText(text); } catch { toast('Couldn’t copy on this phone.'); }
@@ -805,7 +877,89 @@ async function marksMenu() {
 // ---------------- Looking up a word ----------------
 
 /** Shows a word's meaning. Reading pauses meanwhile and carries on after. */
-async function lookUp(word) {
+// ---------------- Word list ----------------
+// Every word looked up is kept with the sentence it was found in, to review and quiz later.
+
+const WORDS_KEY = 'pr-words';
+const words = {
+  all() { try { const l = JSON.parse(localStorage.getItem(WORDS_KEY) || '[]'); return Array.isArray(l) ? l : []; } catch { return []; } },
+  save(list) { try { localStorage.setItem(WORDS_KEY, JSON.stringify(list.slice(0, 500))); } catch {} },
+  add(entry) { this.save([entry, ...this.all().filter((w) => w.word !== entry.word)]); },
+  remove(word) { this.save(this.all().filter((w) => w.word !== word)); },
+  update(word, patch) { this.save(this.all().map((w) => (w.word === word ? { ...w, ...patch } : w))); },
+};
+
+async function wordsMenu() {
+  const list = words.all();
+  if (!list.length) return toast('No words yet. Press and hold a word while reading and choose Look up: it’s kept here to review.');
+  const v = await sheet({
+    title: `Your words (${list.length})`,
+    items: [
+      list.length >= 3 ? { label: 'Quiz me', sub: 'Flashcards, the words you know least first', value: '__quiz' } : null,
+      ...list.map((w) => ({ label: w.word, sub: w.def ? (w.def.length > 70 ? w.def.slice(0, 68) + '…' : w.def) : w.bookTitle, value: w.word })),
+    ],
+    closeLabel: 'Done',
+  });
+  if (!v) return;
+  if (v === '__quiz') return quiz();
+  wordCard(list.find((w) => w.word === v));
+}
+
+async function wordCard(w) {
+  if (!w) return;
+  const body = el('div', { class: 'definition' },
+    w.phonetic ? el('div', { class: 'phonetic' }, w.phonetic) : null,
+    w.pos ? el('div', { class: 'pos' }, w.pos) : null,
+    w.def ? el('div', {}, w.def) : null,
+    w.sentence ? el('div', { class: 'example' }, `“${w.sentence}”`) : null,
+    w.bookTitle ? el('div', { class: 'muted small' }, `${w.bookTitle}${w.page != null ? `, page ${w.page + 1}` : ''}`) : null);
+  const v = await sheet({
+    title: w.word, body,
+    items: [
+      { label: 'Hear it', value: 'hear' },
+      w.bookId ? { label: 'Go to where you found it', value: 'go' } : null,
+      { label: 'Remove from the list', value: 'rm', danger: true },
+    ],
+    closeLabel: 'Back',
+  });
+  if (v === 'hear') { await hearWord(w.word); return wordCard(w); }
+  if (v === 'go') {
+    if (reader.book?.id !== w.bookId) { if (!(await books.getBook(w.bookId))) return toast('That book isn’t in your library any more.'); await openBook(w.bookId); }
+    return reader.goTo(w.page ?? 0, w.si || 0);
+  }
+  if (v === 'rm') { words.remove(w.word); return wordsMenu(); }
+  if (v === null) return wordsMenu();
+}
+
+/** Flashcards: up to 10 words, the ones known least (and not seen lately) first. */
+async function quiz() {
+  const deck = words.all().filter((w) => w.def)
+    .sort((a, b) => (a.known || 0) - (b.known || 0) || (a.quizzed || 0) - (b.quizzed || 0)).slice(0, 10);
+  let right = 0, done = 0;
+  for (const w of deck) {
+    const show = await sheet({
+      title: w.word,
+      text: `Card ${done + 1} of ${deck.length}. Do you remember what it means?`,
+      body: w.sentence ? el('div', { class: 'definition' }, el('div', { class: 'example' }, `“${w.sentence}”`)) : null,
+      items: [{ label: 'Show the meaning', value: 'show' }],
+      closeLabel: 'Stop',
+    });
+    if (!show) break;
+    const got = await sheet({
+      title: w.word,
+      body: el('div', { class: 'definition' }, w.pos ? el('div', { class: 'pos' }, w.pos) : null, el('div', {}, w.def)),
+      items: [{ label: 'I knew it', value: 'yes' }, { label: 'I didn’t', value: 'no' }],
+      closeLabel: 'Stop',
+    });
+    if (!got) break;
+    done++;
+    if (got === 'yes') right++;
+    words.update(w.word, { known: Math.max(0, (w.known || 0) + (got === 'yes' ? 1 : -1)), quizzed: Date.now() });
+  }
+  if (done) toast(`${right} of ${done} known. ${right === done ? 'Well done!' : 'The ones you missed come up first next time.'}`);
+}
+
+async function lookUp(word, found = null) {
   const wasPlaying = reader.playing;
   if (wasPlaying) reader.pause();
   busy(`Looking up “${word}”…`);
@@ -819,6 +973,13 @@ async function lookUp(word) {
       r.senses.slice(0, 4).map((sense) => el('div', { class: 'sense' },
         sense.pos ? el('div', { class: 'pos' }, sense.pos) : null,
         el('ol', {}, sense.defs.map((d) => el('li', {}, d.text, d.example ? el('div', { class: 'example' }, `“${d.example}”`) : null))))));
+    const first = r.senses.find((x) => x.defs?.length);
+    const b = reader.book;
+    words.add({
+      word: (r.word || word).toLowerCase(), phonetic: r.phonetic || '', pos: first?.pos || '', def: first?.defs[0]?.text || '',
+      sentence: found?.text?.slice(0, 300) || '', bookId: b?.id, bookTitle: b?.title, page: found?.page, si: found?.i, at: Date.now(),
+    });
+    text = 'Saved to your word list (⋯ › Word list).';
   } else text = err ? `${err.message} Looking up words needs the internet.` : 'No meaning found for this word.';
   await sheet({ title: r?.word || word, text, body, closeLabel: wasPlaying ? 'Keep listening' : 'Done' });
   if (wasPlaying && reader.book) reader.play();
@@ -977,6 +1138,45 @@ reader.addEventListener('change', () => renderReader(false));
 reader.addEventListener('page', () => renderReader(true));
 reader.addEventListener('ready', renderStatus);
 reader.addEventListener('finished', onBookFinished);
+reader.addEventListener('bedtime', () => setStatusFlash(`Bedtime: the sleep timer is set for ${settingsNow().bedtimeSleep || 30} minutes`));
+
+// ---------------- Undo a jump ----------------
+// After a jump (search, chapters, the timeline, a mark) a button offers the way back for a while.
+
+let undoTimer = 0;
+const placeName = (j) => {
+  const b = reader.book;
+  const ci = b ? chapterAt(b, j.page) : -1;
+  return `page ${j.page + 1}${ci >= 0 ? ` · ${b.chapters[ci].title}` : ''}`;
+};
+reader.addEventListener('jumped', () => {
+  const j = reader.lastJump;
+  if (!j) return;
+  $('#undo-text').textContent = j.page === reader.lastJumpTo?.page ? 'Back to where you were' : `Back to page ${j.page + 1}`;
+  $('#undo-jump').hidden = false;
+  clearTimeout(undoTimer);
+  undoTimer = setTimeout(() => { $('#undo-jump').hidden = true; }, 9000);
+});
+$('#undo-jump').addEventListener('click', () => {
+  clearTimeout(undoTimer);
+  $('#undo-jump').hidden = true;
+  reader.undoJump();
+});
+
+async function jumpsMenu() {
+  const list = [...(reader.book?.jumps || [])].reverse();
+  if (!list.length) return toast('No jumps yet. When you jump somewhere (search, chapters, the timeline), the place you left is kept here.');
+  const ago = (t) => {
+    const m = Math.round((Date.now() - t) / 60000);
+    return m < 1 ? 'just now' : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : new Date(t).toLocaleDateString();
+  };
+  const v = await sheet({
+    title: 'Places you jumped from',
+    text: 'Tap one to go back there.',
+    items: list.map((j, i) => ({ label: placeName(j).replace(/^p/, 'P'), sub: ago(j.at), value: i + 1 })),
+  });
+  if (v) reader.undoJump(list[v - 1]);
+}
 reader.addEventListener('rewound', () => setStatusFlash('Went back a little, to pick up where you were'));
 
 // ---------------- Audio ready ahead ----------------
@@ -1056,7 +1256,9 @@ music.shouldWait = (urgent) => reader.waiting || reader.buildTarget > 0 ||
 // If the phone stops the reading as soon as the music starts, the two can't play together here:
 // turn the music off and carry on reading.
 reader.addEventListener('interrupted', () => {
-  const justStarted = (x) => x.on && x.startedAt && Date.now() - x.startedAt < 3000;
+  // Only music or a sound that started while the voice was already going (not both at once, as
+  // when playing starts or AirPods go back in) can be what made the phone pause the reading.
+  const justStarted = (x) => x.on && x.startedAt && Date.now() - x.startedAt < 3000 && x.startedAt - reader.playingSince > 1000;
   const m = justStarted(music), a = justStarted(ambient);
   if (!m && !a) return;
   if (m) music.setStyle('off');
@@ -1321,14 +1523,18 @@ $('#reader-menu-btn').addEventListener('click', async () => {
       { label: 'Voice…', sub: neural ? voiceById(reader.voiceId)?.label : 'iPhone voice', value: 'voice' },
       { label: 'Music and sounds…', sub: [music.on && STYLES[music.style].label, ambient.on && ambient.label].filter(Boolean).join(' + ') || 'Off', value: 'music' },
       { label: 'Search in this book…', value: 'search' },
+      { label: 'People and places…', sub: 'Names in this book, and where they come up', value: 'names' },
+      b.jumps?.length ? { label: 'Places you jumped from…', sub: 'Undo a jump', value: 'jumps' } : null,
       { label: 'Go to page…', value: 'goto' },
       { label: b.stopAfterPage ? `Stop after page ${b.stopAfterPage}…` : 'Stop after page…', value: 'stop' },
       { label: showingImage ? 'Show text' : 'Show page picture', value: 'image' },
       { label: 'Download…', sub: 'Save a video or audio of the reading', value: 'download' },
       { label: 'Listening stats', value: 'stats' },
+      { label: 'Word list…', sub: 'Words you looked up, and a quiz', value: 'words' },
       { label: 'Pronunciation fixes…', sub: 'Words the voice says wrong', value: 'pron' },
       { label: 'Lock-screen buttons…', sub: SKIP_MODES[reader.skipMode()].label, value: 'skip' },
       { label: 'Text and theme…', sub: 'Size, font, sepia and dark, focus mode', value: 'look' },
+      { label: 'Listening options…', sub: 'Voice boost, shorter pauses, chapter titles, bedtime', value: 'listen' },
       latestUpdate?.newer ? { label: `Update to version ${latestUpdate.latest}…`, sub: `You have ${APP_VERSION}`, value: 'update' } : null,
     ].filter(Boolean),
   });
@@ -1362,8 +1568,82 @@ $('#reader-menu-btn').addEventListener('click', async () => {
     if (showingImage) renderPageImage();
     renderReader(false);
   } else if (v === 'look') lookMenu();
+  else if (v === 'listen') listeningMenu();
   else if (v === 'search') searchBook();
+  else if (v === 'names') namesMenu();
+  else if (v === 'jumps') jumpsMenu();
+  else if (v === 'words') wordsMenu();
 });
+
+// ---------------- People and places ----------------
+
+async function namesMenu() {
+  const b = reader.book;
+  if (!b) return;
+  if (!b.names || b.namesPages !== b.pageCount) {
+    let stop = false;
+    busy('Finding names…');
+    const list = await findNames(b.pageCount, (i) => books.pageText(b, i, false),
+      (f) => busy(`Finding names… ${Math.round(f * 100)}%`), () => stop || reader.book !== b);
+    busy(null);
+    if (!list) return;
+    b.names = list;
+    b.namesPages = b.pageCount;
+    await books.saveBook(b);
+  }
+  if (!b.names.length) return toast('No names found that come up often. (Pages that are only a picture are included once they’ve been read.)');
+  const v = await sheet({
+    title: 'People and places',
+    text: 'Names that come up most in this book. Tap one to find it.',
+    items: b.names.map((x, i) => ({ label: x.name, sub: `${x.count} mentions · first on page ${x.page + 1}`, value: i + 1 })),
+    closeLabel: 'Done',
+  });
+  if (v) nameMenu(b.names[v - 1]);
+}
+
+async function nameMenu(x) {
+  const fixes = pronunciationFixes();
+  const fix = fixes.find((f) => f.from.toLowerCase() === x.name.toLowerCase());
+  const v = await sheet({
+    title: x.name,
+    text: `${x.count} mentions, first on page ${x.page + 1}.`,
+    items: [
+      { label: 'Go to the first mention', value: 'first' },
+      { label: 'Next mention after here', value: 'next' },
+      { label: 'Hear how it’s said', value: 'hear' },
+      { label: fix ? `Said as “${fix.to}”: change…` : 'Fix how it’s said…', value: 'fix' },
+    ],
+    closeLabel: 'Back',
+  });
+  if (v === 'first') return findMention(x.name, 0, -1);
+  if (v === 'next') return findMention(x.name, reader.page, reader.sentence);
+  if (v === 'hear') { await hearWord(fix?.to || x.name); return nameMenu(x); }
+  if (v === 'fix') {
+    const to = await sheet({ title: `How to say “${x.name}”`, text: 'Spell it the way it sounds. Hyphens help: Kwee-kweg.', input: 'How it sounds', inputValue: fix?.to || '', okLabel: 'Save' });
+    if (!to?.trim()) return nameMenu(x);
+    await savePronunciations([...fixes.filter((f) => f !== fix), { from: x.name, to: to.trim() }]);
+    return nameMenu(x);
+  }
+  if (v === null) return namesMenu();
+}
+
+/** Goes to the first place `name` comes up after (page, sentence). */
+async function findMention(name, page, sentence) {
+  const b = reader.book;
+  const re = new RegExp(`(^|[^\\p{L}])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}])`, 'u');
+  busy('Looking…');
+  try {
+    for (let p = page; p < b.pageCount; p++) {
+      const text = await books.pageText(b, p, false).catch(() => '');
+      if (!text) continue;
+      const c = pageContent(text);
+      for (let i = p === page ? sentence + 1 : 0; i < c.sentences.length; i++) {
+        if (re.test(text.slice(c.sentences[i].start, c.sentences[i].end))) { busy(null); return reader.goTo(p, i); }
+      }
+    }
+  } finally { busy(null); }
+  toast(`No more mentions of ${name} after here.`);
+}
 
 // ---------------- Search in a book ----------------
 
@@ -1429,21 +1709,54 @@ function searchBook() {
   if (lastSearch) run();
 }
 
+/** A row of choices for a settings sheet: tapping one applies it straight away. */
+function segRow(body, label, options, current, pick) {
+  const btns = options.map(([value, text]) => {
+    const b = el('button', { class: 'seg-btn' + (value === current() ? ' on' : ''), 'data-v': String(value) }, text);
+    b.addEventListener('click', () => {
+      pick(value);
+      for (const x of btns) x.classList.toggle('on', x.dataset.v === String(current()));
+      if (reader.book) highlight(true);
+    });
+    return b;
+  });
+  body.append(el('div', { class: 'look-row' }, el('div', { class: 'look-label' }, label), el('div', { class: 'seg' }, ...btns)));
+}
+
+/** Listening options: changes to how the audio is made, and bedtime mode. */
+async function listeningMenu() {
+  const body = el('div', { class: 'look' });
+  const AUDIO = ['voiceBoost', 'shortPauses', 'chapterChime', 'skipClutter'];
+  const before = JSON.stringify(AUDIO.map((k) => !!settingsNow()[k]));
+  const onOff = [[true, 'On'], [false, 'Off']];
+  const flag = (k) => () => !!settingsNow()[k];
+  const setFlag = (k) => (v) => saveSettings({ [k]: v });
+  segRow(body, 'Voice boost · clearer speech in the car, on a train or over noise', onOff, flag('voiceBoost'), setFlag('voiceBoost'));
+  segRow(body, 'Shorter pauses · less silence between sentences (about 10% quicker)', onOff, flag('shortPauses'), setFlag('shortPauses'));
+  segRow(body, 'Chapter titles · a soft chime and the title at each new chapter', onOff, flag('chapterChime'), setFlag('chapterChime'));
+  segRow(body, 'Skip the clutter · leave out citations like [12] or (Smith, 2019), footnote numbers, web links and figure captions', onOff, flag('skipClutter'), setFlag('skipClutter'));
+  segRow(body, 'Bedtime mode · dark screen, a little slower, and the sleep timer starts by itself',
+    [['off', 'Off'], ['evening', '9 pm – 6 am'], ['on', 'Always']], () => settingsNow().bedtime || 'off',
+    (v) => { saveSettings({ bedtime: v }); applyLook(); reader.useRate(reader.rate); });
+  segRow(body, 'Bedtime sleep timer', [[15, '15 min'], [30, '30 min'], [45, '45 min'], [60, '1 hour']],
+    () => settingsNow().bedtimeSleep || 30, (v) => saveSettings({ bedtimeSleep: v }));
+  await sheet({
+    title: 'Listening options',
+    text: 'AirPods: taking one out pauses the book, and putting it back carries on (with Automatic Ear Detection on in Bluetooth settings).',
+    body, closeLabel: 'Done',
+  });
+  if (JSON.stringify(AUDIO.map((k) => !!settingsNow()[k])) !== before && reader.book) {
+    // Audio already made doesn't have the change: make it again from here on.
+    const wasPlaying = reader.playing;
+    await reader.clearAudio();
+    if (wasPlaying) reader.play();
+  }
+}
+
 /** One sheet of live controls: each tap changes the page behind it straight away. */
 function lookMenu() {
   const body = el('div', { class: 'look' });
-  const row = (label, options, current, pick) => {
-    const btns = options.map(([value, text]) => {
-      const b = el('button', { class: 'seg-btn' + (value === current() ? ' on' : ''), 'data-v': String(value) }, text);
-      b.addEventListener('click', () => {
-        pick(value);
-        for (const x of btns) x.classList.toggle('on', x.dataset.v === String(current()));
-        highlight(true);
-      });
-      return b;
-    });
-    body.append(el('div', { class: 'look-row' }, el('div', { class: 'look-label' }, label), el('div', { class: 'seg' }, ...btns)));
-  };
+  const row = (...a) => segRow(body, ...a);
   row('Theme', [['auto', 'Auto'], ['light', 'Light'], ['sepia', 'Sepia'], ['dark', 'Dark'], ['black', 'Black']],
     () => look.theme, (v) => saveLook({ theme: v }));
   row('Font', [['serif', 'Serif'], ['sans', 'Sans'], ['dyslexic', 'Dyslexic']], () => look.font, (v) => saveLook({ font: v }));
@@ -1679,8 +1992,17 @@ async function backupLibrary() {
   });
 }
 
+async function shareQuote(b, text) {
+  const blob = await quoteCard({ text, title: b.title, author: b.author, font: look.font });
+  if (!blob) return toast('Couldn’t make the picture on this phone.');
+  const u = URL.createObjectURL(blob);
+  const preview = el('img', { src: u, class: 'quote-preview', alt: 'Quote card' });
+  await offerFile(blob, `${b.title.replace(/[\\/:*?"<>|]+/g, '').slice(0, 40).trim() || 'Quote'} - quote.png`, 'Quote card', '', preview);
+  URL.revokeObjectURL(u);
+}
+
 /** Offers a made file: share it (Files, Notes, Mail…) or download it. Both need to start from a tap. */
-function offerFile(blob, name, title, text) {
+function offerFile(blob, name, title, text, body = null) {
   const file = new File([blob], name, { type: blob.type });
   const canShare = !!navigator.canShare?.({ files: [file] });
   const save = () => {
@@ -1692,7 +2014,7 @@ function offerFile(blob, name, title, text) {
     setTimeout(() => URL.revokeObjectURL(u), 60000);
   };
   return sheet({
-    title, text,
+    title, text, body,
     items: [
       canShare ? { label: 'Save or share the file…', value: 'share', onTap: () => navigator.share({ files: [file], title: name }).catch(() => {}) } : null,
       { label: canShare ? 'Download it instead' : 'Download the file', value: 'dl', onTap: save },
