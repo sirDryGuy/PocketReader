@@ -2,7 +2,7 @@
 // App code: network first, checked with the website each time (so updates arrive), falling back to
 // the cache when offline.
 // Big library files (vendor/): cache first, since they never change at the same address.
-const VERSION = 'v15';
+const VERSION = 'v16';
 const APP = `app-${VERSION}`;
 const LIBS = 'libs-v1';
 const SHELL = [

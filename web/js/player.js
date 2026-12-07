@@ -35,6 +35,13 @@ export class Reader extends EventTarget {
     this.sentence = 0;
     this.playing = false;
     this.waiting = false;
+    this.bridging = false;     // reading with the iPhone voice while the natural voice's audio is made
+    this.keepingAlive = false; // a near-silent sound keeps the app running while it gets ready
+    document.addEventListener('visibilitychange', () => {
+      // iPhones stop their own voice when the screen locks: wait for the natural voice's audio instead.
+      if (document.hidden && this.bridging) { this.stopBridge(); this.emit(); }
+      else if (!document.hidden && this.playing && this.waiting && !this.bridging) this.startBridge(this.gen);
+    });
     this.status = '';
     this.sleepEnd = null;
     this.sleepAtPageEnd = false;
@@ -82,6 +89,7 @@ export class Reader extends EventTarget {
       if (!this.playing && this.current && this.mode() === 'neural' && this.audio.getAttribute('src') === this.current.url) {
         this.playing = true;
         this.pausedBy = null;
+    if (this.keepingAlive) { this.keepingAlive = false; this.keepAliveAudio.pause(); this.metaLabel = null; }
     this.trainResume();
         if (this.book) this.book.pausedAt = null;
         this.updatePositionState();
@@ -159,6 +167,15 @@ export class Reader extends EventTarget {
     if (this.sentence >= (this.contents.get(this.page)?.sentences.length || 0)) this.sentence = 0;
     this.emit();
     this.updateMetadata();
+    // "Get ready to listen" was cut short (the app was closed): carry on.
+    const prep = book.preparing;
+    if (prep && this.book === book && this.mode() === 'neural' && Date.now() - prep.at < 2 * 86400000) {
+      this.prepareTarget = prep.audio;
+      this.setStatus('Carrying on getting ready…');
+      this.requestWakeLock();
+      this.pump();
+      this.emit('prepare-resumed');
+    } else if (prep) { book.preparing = null; }
   }
 
   close() {
@@ -179,6 +196,8 @@ export class Reader extends EventTarget {
   endBackgroundWork() {
     this.prepareTarget = 0;
     this.buildTarget = 0;
+    if (this.book?.preparing) { this.book.preparing = null; this.savePosition(); }
+    this.stopKeepAlive();
     this.releaseWakeLock();
   }
 
@@ -429,7 +448,7 @@ export class Reader extends EventTarget {
       return;
     }
     const p = trainProgress();
-    const listening = this.playing && !this.waiting && (this.mode() === 'system' || !this.audio.paused);
+    const listening = this.playing && (this.bridging || (!this.waiting && (this.mode() === 'system' || !this.audio.paused)));
     if (listening) {
       p.secs += dt;
       p.lastAt = now;
@@ -660,9 +679,10 @@ export class Reader extends EventTarget {
     if (this.playing) this.pausedBy = by;
     this.playing = false;
     if (!this.sleepEnd) this.setVolume(1);
-    if (this.buildTarget) { this.buildTarget = 0; this.releaseWakeLock(); }
+    if (this.buildTarget) { this.buildTarget = 0; this.releaseWakeLock(); if (!this.prepareTarget) this.stopKeepAlive(); }
     this.waiting = false;
     this.switching = false;
+    this.bridging = false;
     this.audio.pause();
     if (window.speechSynthesis) speechSynthesis.cancel();
     this.savePosition();
@@ -690,6 +710,7 @@ export class Reader extends EventTarget {
 
   async startAt(page, sentence) {
     const gen = ++this.gen;
+    this.stopBridge();
     if (this.mode() === 'system') return this.speakSystem(gen);
     const c = await this.content(page);
     if (!c.sentences.length || sentence >= c.sentences.length) {
@@ -708,6 +729,7 @@ export class Reader extends EventTarget {
       this.waiting = true;
       this.audio.pause();
       this.emit();
+      this.startBridge(gen);
     }
     this.pump();
   }
@@ -794,7 +816,7 @@ export class Reader extends EventTarget {
     if (gen !== this.gen || !this.playing) return;
     this.setPos(next.page, next.sentence);
     if (nextSeg) this.playSegment(nextSeg, next.sentence);
-    else { this.waiting = true; this.current = null; this.emit(); }
+    else { this.waiting = true; this.current = null; this.emit(); this.startBridge(gen); }
     this.savePosition();
     this.pump();
   }
@@ -1031,8 +1053,16 @@ export class Reader extends EventTarget {
           this.play();
           continue;
         }
+        this.updatePrepareMeta();
         if (!gap || audio >= target) {
-          if (this.prepareTarget) { this.prepareTarget = 0; this.releaseWakeLock(); this.setStatus(gap ? '' : 'Ready to the end.'); }
+          if (this.prepareTarget) {
+            this.prepareTarget = 0;
+            if (this.book.preparing) { this.book.preparing = null; this.savePosition(); }
+            this.releaseWakeLock();
+            this.stopKeepAlive(!this.playing); // a chime: it's ready
+            this.setStatus(gap ? 'Ready to listen.' : 'Ready to the end.');
+            this.emit('prepared');
+          }
           break;
         }
         try {
@@ -1050,9 +1080,12 @@ export class Reader extends EventTarget {
         // waiting, a sentence or two; otherwise as much as can be made before the ready audio runs out.
         let limit = 0;
         if (this.playing && secs < URGENT) {
-          limit = this.waiting || secs < 1 ? 160 : Math.max(160, secs * this.speedOfMaking() * this.charsPerSecond * 0.5);
+          limit = this.bridging ? 320 : this.waiting || secs < 1 ? 160 : Math.max(160, secs * this.speedOfMaking() * this.charsPerSecond * 0.5);
         }
-        await this.render(gap.page, gap.sentence, limit, gen);
+        let at = gap;
+        // The iPhone voice is reading this sentence: start the natural voice's audio after it.
+        if (this.bridging && gap.page === this.page && gap.sentence === this.sentence) at = (await this.nextPos(gap.page, gap.sentence)) || gap;
+        await this.render(at.page, at.sentence, limit, gen);
       }
     } catch (err) {
       if (err?.name !== 'AbortError') { // AbortError: the voice was changed; the new voice takes over
@@ -1103,7 +1136,7 @@ export class Reader extends EventTarget {
       while (end + 1 <= to && chars + len(end + 1) <= limit) { end++; chars += len(end); }
       to = end;
     }
-    if (this.waiting && page === this.page) this.setStatus('Preparing audio…');
+    if (this.waiting && !this.bridging && page === this.page) this.setStatus('Preparing audio…');
     const starts = [], ends = [];
     let total = 0, rate = 0, chars = 0, busy = 0, made = 0;
     // Listening options (changing one deletes the audio made so far, so it's made again with it).
@@ -1118,7 +1151,9 @@ export class Reader extends EventTarget {
         if (stale()) return abandon();
         if (gen !== this.gen && (page < this.page || page > this.page + 3)) return abandon(); // listener moved away
         // The listener is waiting for different audio: drop this job so theirs starts sooner.
-        if (this.waiting && this.playing && !(page === this.page && from <= this.sentence && this.sentence <= to)) return abandon();
+        // (While the iPhone voice reads, the job is only dropped once the reading has gone past it.)
+        if (this.waiting && this.playing && (this.bridging ? this.page > page || (this.page === page && this.sentence > to)
+          : !(page === this.page && from <= this.sentence && this.sentence <= to))) return abandon();
         starts.push(i === from ? 0 : total / (rate || 22050) + MP3_DELAY);
         // The sentence, or its narration and dialogue parts in two voices, one after the other.
         const parts = tts2 ? dialogueParts(c, i) : [{ text: sentenceText(c, i), quote: false }];
@@ -1185,7 +1220,7 @@ export class Reader extends EventTarget {
     this.segments.set(`${page}:${from}`, seg);
     if (this.status === 'Preparing audio…') this.setStatus('');
     // If the listener is waiting for exactly this audio, start it.
-    if (this.playing && this.waiting && this.page === page && from <= this.sentence && this.sentence <= to) {
+    if (this.playing && this.waiting && !this.bridging && this.page === page && from <= this.sentence && this.sentence <= to) {
       this.waiting = false;
       this.playSegment(seg, this.sentence);
     }
@@ -1193,18 +1228,24 @@ export class Reader extends EventTarget {
   }
 
   /** "Get ready to listen": make `audioSecs` of audio (at normal speed) ahead, even while paused. */
-  async prepare(audioSecs) {
+  async prepare(audioSecs, { background = true } = {}) {
     if (this.mode() !== 'neural') return;
     this.prepareTarget = audioSecs;
+    // Kept with the book: if the app is closed before it's done, it carries on when the book is opened again.
+    this.book.preparing = { audio: audioSecs, at: Date.now() };
+    this.savePosition();
     this.setStatus('Getting ready…');
     this.requestWakeLock();
+    if (background) this.startKeepAlive();
     this.pump();
   }
 
   cancelPrepare() {
     this.prepareTarget = 0;
     this.buildTarget = 0;
+    if (this.book?.preparing) { this.book.preparing = null; this.savePosition(); }
     this.releaseWakeLock();
+    this.stopKeepAlive();
     this.setStatus('');
     this.emit();
   }
@@ -1215,6 +1256,7 @@ export class Reader extends EventTarget {
     this.unlockAudio();
     this.buildTarget = audioSecs;
     this.requestWakeLock();
+    this.startKeepAlive();
     this.emit();
     this.pump();
   }
@@ -1299,8 +1341,8 @@ export class Reader extends EventTarget {
 
   /** How far through the current sentence the voice is (0..1), or null if not known. */
   sentenceProgress() {
-    if (!this.playing || this.waiting) return null;
-    if (this.mode() === 'system') {
+    if (!this.playing || (this.waiting && !this.bridging)) return null;
+    if (this.mode() === 'system' || this.bridging) {
       const w = this.systemWord;
       return w && w.page === this.page && w.sentence === this.sentence ? w.fraction : null;
     }
@@ -1313,6 +1355,160 @@ export class Reader extends EventTarget {
     const t1 = seg.ends?.[i] ?? ((seg.starts[i + 1] ?? seg.duration) - SENTENCE_GAP);
     if (t1 <= t0) return null;
     return Math.max(0, Math.min(1, (this.audio.currentTime - t0) / (t1 - t0)));
+  }
+
+  // ---------- The iPhone voice while audio is being made ----------
+
+  /** Whether to read with the iPhone voice while the natural voice's audio isn't ready (on unless turned off). */
+  bridgeOn() {
+    return settings().bridge !== false && !!window.speechSynthesis && typeof SpeechSynthesisUtterance !== 'undefined';
+  }
+
+  /**
+   * Reads the current sentence with the iPhone voice, then the next, until the natural voice's
+   * audio is ready for the next sentence; then that takes over. Only while the screen is on
+   * (iPhones stop their voice when the screen locks; then it waits for the audio as before).
+   */
+  startBridge(gen) {
+    if (!this.bridgeOn() || document.hidden || !this.playing || !this.waiting || gen !== this.gen) return;
+    this.bridgeSentence(gen);
+  }
+
+  async bridgeSentence(gen) {
+    const c = await this.content(this.page);
+    if (gen !== this.gen || !this.playing || !this.waiting || document.hidden) { this.bridging = false; return; }
+    const text = speakable(sentenceText(c, this.sentence));
+    if (!text) { this.bridging = false; return; }
+    this.bridging = true;
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    const v = this.systemVoice();
+    if (v) { u.voice = v; u.lang = v.lang; }
+    u.rate = Math.min(2, this.playRate());
+    const page = this.page, sentence = this.sentence;
+    this.systemWord = null;
+    u.onboundary = (e) => {
+      if (e.name !== 'word' || gen !== this.gen) return;
+      this.systemWord = { page, sentence, fraction: text.length ? e.charIndex / text.length : 0 };
+    };
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(this.bridgeTimer);
+      if (gen === this.gen && this.bridging && this.page === page && this.sentence === sentence) this.afterBridgeSentence(gen);
+    };
+    u.onend = finish;
+    // Phones sometimes never say a sentence ended: go on anyway after a generous while.
+    clearTimeout(this.bridgeTimer);
+    this.bridgeTimer = setTimeout(() => {
+      if (done || gen !== this.gen || !this.bridging) return;
+      try { speechSynthesis.cancel(); } catch {}
+      finish();
+    }, 3000 + (text.length / (12 * u.rate)) * 1500);
+    u.onerror = (e) => {
+      if (done || gen !== this.gen || e.error === 'interrupted' || e.error === 'canceled') return;
+      done = true;
+      clearTimeout(this.bridgeTimer);
+      this.bridging = false; // can't speak: wait for the audio instead (it starts as soon as it's made)
+      this.findSegment(this.page, this.sentence).then((seg) => {
+        if (seg && gen === this.gen && this.playing && this.waiting && !this.bridging) { this.waiting = false; this.playSegment(seg, this.sentence); }
+      });
+      this.emit();
+    };
+    speechSynthesis.speak(u);
+    this.emit();
+  }
+
+  /** The iPhone voice finished a sentence: on to the next, in the natural voice if its audio is ready. */
+  async afterBridgeSentence(gen) {
+    const L = this.loop;
+    if (L && this.page === L.page && this.sentence >= L.to) { this.bridging = false; return this.loopAgain(); }
+    if (this.sleepFinishing) { this.bridging = false; this.savePosition(); return this.sleepStopped(); }
+    const next = await this.nextPos(this.page, this.sentence);
+    if (gen !== this.gen || !this.playing) return;
+    if (!next || this.stopsBefore(this.page, next.page)) { this.bridging = false; return this.finishedOrStopped(this.page, next); }
+    this.setPos(next.page, next.sentence);
+    this.savePosition();
+    this.updateMetadata();
+    const seg = await this.findSegment(next.page, next.sentence);
+    if (gen !== this.gen || !this.playing) return;
+    if (seg) {
+      this.bridging = false;
+      this.waiting = false;
+      if (this.status === 'Preparing audio…') this.setStatus('');
+      this.playSegment(seg, next.sentence);
+      return;
+    }
+    this.bridgeSentence(gen);
+    this.pump();
+  }
+
+  stopBridge() {
+    clearTimeout(this.bridgeTimer);
+    if (!this.bridging) return;
+    this.bridging = false;
+    try { speechSynthesis.cancel(); } catch {}
+  }
+
+  // ---------- Getting ready in the background ----------
+
+  /**
+   * While "Get ready to listen" runs, a near-silent sound plays on its own audio element, so the phone
+   * keeps the app running after you switch apps or lock the screen (the way it does while reading).
+   * The lock screen shows how far along it is. Must start from a tap. A chime plays when it's done.
+   */
+  startKeepAlive() {
+    try {
+      if (!this.keepAliveAudio) {
+        const a = new Audio();
+        a.setAttribute('playsinline', '');
+        a.loop = true;
+        // Not pure silence (some phones treat that as nothing playing): a whisper of noise, far below hearing.
+        const rate = 8000, pcm = new Float32Array(rate * 5);
+        for (let i = 0; i < pcm.length; i++) pcm[i] = (Math.random() - 0.5) * 0.0004;
+        this.keepAliveURL = wavURL(pcm, rate);
+        this.keepAliveAudio = a;
+      }
+      const a = this.keepAliveAudio;
+      a.loop = true;
+      a.src = this.keepAliveURL;
+      a.play().then(() => {
+        if ((!this.prepareTarget && !this.buildTarget) || this.playing) { a.pause(); return; } // done, stopped, or reading already
+        this.keepingAlive = true; this.updatePrepareMeta(); this.emit();
+      }).catch(() => {});
+      try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch {}
+    } catch {}
+  }
+
+  stopKeepAlive(chimeFirst = false) {
+    const a = this.keepAliveAudio;
+    if (!a || !this.keepingAlive) return;
+    this.keepingAlive = false;
+    if (chimeFirst) {
+      a.loop = false;
+      a.src = wavURL(chime(22050), 22050);
+      a.play().catch(() => {});
+    } else a.pause();
+    this.metaLabel = null;
+    this.updateMetadata();
+    this.updatePositionState();
+  }
+
+  /** The lock screen while getting ready: how much is made. */
+  updatePrepareMeta() {
+    const ms = navigator.mediaSession;
+    if (!ms || !this.book || !this.keepingAlive || this.playing || typeof MediaMetadata === 'undefined') return;
+    const goal = this.prepareTarget || this.buildTarget;
+    if (!goal) return;
+    const pct = Math.min(99, Math.round(((this.readyAudio || 0) / goal) * 100));
+    const label = `Getting ready to listen · ${pct}%`;
+    if (this.metaLabel === label) return;
+    this.metaLabel = label;
+    try {
+      ms.metadata = new MediaMetadata({ title: this.book.title, artist: label, album: 'Pocket Reader', artwork: [{ src: ICON, sizes: '512x512', type: 'image/png' }] });
+      ms.playbackState = 'playing';
+    } catch {}
   }
 
   // ---------- iPhone (system) voice ----------
@@ -1377,7 +1573,11 @@ export class Reader extends EventTarget {
     // AirPods send these too: "pause" when one is taken out, "play" when it's put back in
     // (with Automatic Ear Detection on). Headphone buttons and the lock screen use them as well.
     set('play', () => { this.play(); this.emit('remote-play'); });
-    set('pause', () => this.pause('headphones'));
+    set('pause', () => {
+      // Paused on the lock screen while getting ready: stop running in the background (it carries on while the app is open).
+      if (!this.playing && this.keepingAlive) return this.stopKeepAlive();
+      this.pause('headphones');
+    });
     set('stop', () => this.pause('headphones'));
     set('seekto', (d) => {
       if (this.current && d?.seekTime != null) { this.audio.currentTime = d.seekTime; this.onTime(); this.updatePositionState(); }
