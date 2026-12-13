@@ -4,3 +4,4 @@ Payload/
 *.ipa
 .DS_Store
 icon_src/
+node_modules/

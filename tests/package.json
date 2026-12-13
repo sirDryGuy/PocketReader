@@ -1,0 +1,12 @@
+{
+  "name": "pocket-reader-tests",
+  "private": true,
+  "type": "module",
+  "description": "Checks Pocket Reader before each update goes live. Run: npm ci && npx playwright install chromium && npm test",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 files.test.mjs app.test.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
+  }
+}
