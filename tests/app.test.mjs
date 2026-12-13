@@ -18,9 +18,11 @@ before(async () => {
 after(async () => { await browser?.close(); server?.close(); });
 
 /** A fresh phone: empty storage, iPhone-sized, outside sites blocked, a stand-in iPhone voice. */
-async function phone() {
+async function phone({ blockOutside = true } = {}) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true });
-  await context.route((url) => !/^https?:\/\/(localhost|127\.0\.0\.1)[:/]/.test(url.href), (r) => r.abort());
+  // Blocking requests turns off the browser's offline helper (service worker), so the offline test
+  // leaves this out; it only ever opens the app's own files.
+  if (blockOutside) await context.route((url) => !/^https?:\/\/(localhost|127\.0\.0\.1)[:/]/.test(url.href), (r) => r.abort());
   // The test browser has no iPhone voice, so this one "speaks" each sentence in 40 ms a word.
   await context.addInitScript(() => {
     let cur = null, timer = null;
@@ -117,7 +119,7 @@ test('the iPhone voice reads sentence after sentence, pauses, and the place is k
 });
 
 test('after one visit the app opens with no internet', async () => {
-  const { context, page, errors } = await phone();
+  const { context, page, errors } = await phone({ blockOutside: false });
   await openLibrary(page);
   // Wait for the offline helper (service worker) to finish saving the app's files.
   const ready = await page.evaluate(() => Promise.race([
