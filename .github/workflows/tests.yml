@@ -1,8 +1,11 @@
 name: Tests
 
-# Opens the app in a real browser and checks the main features. Runs on every pull request, and
-# before every publish (pages.yml calls this first, so a failing update never reaches the phone).
+# Opens the app in a real browser and checks the main features. Runs on every pull request, on
+# pushes to any branch other than main, and before every publish (pages.yml calls this first, so a failing update never reaches the phone).
 on:
+  push:
+    branches-ignore: [main]
+    paths: ['web/**', 'tests/**', '.github/workflows/tests.yml', '.github/workflows/pages.yml']
   pull_request:
     paths: ['web/**', 'tests/**', '.github/workflows/tests.yml', '.github/workflows/pages.yml']
   workflow_call:
