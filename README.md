@@ -108,6 +108,20 @@ A new version reaches the app once it's merged into `main` and the publish run h
 - Audio for pages you've already heard is deleted automatically to save space. **⋯ › Delete all saved audio** in the library clears the rest, including saved music.
 - If audio ever stops while the phone is locked, it's usually because it caught up with the audio that was ready. Use **Get ready to listen** before locking.
 
+### Tests
+
+Every update is checked before it goes live. The publish run (`.github/workflows/pages.yml`) first runs the tests (`.github/workflows/tests.yml`), and if any fails nothing is published, so your phone keeps the version it has. The tests also run on every pull request.
+
+They open the app in a real browser sized like an iPhone, with no internet beyond the app itself, and check that:
+
+- it opens with no errors and shows its version and the welcome book;
+- a text book and a PDF open and are split into sentences;
+- the iPhone voice reads sentence after sentence (a stand-in voice, since the test browser has none), pauses, highlights the right sentence, and the place is kept after reopening;
+- after one visit it opens with no internet;
+- every app file is in the offline list, every module it imports exists, and the version has its notes.
+
+To run them on a computer: `cd tests && npm ci && npx playwright install chromium && npm test`.
+
 ### Files (web)
 
 | File | What it does |

@@ -1,0 +1,31 @@
+name: Tests
+
+# Opens the app in a real browser and checks the main features. Runs on every pull request, on
+# pushes to any branch other than main, and before every publish (pages.yml calls this first, so a failing update never reaches the phone).
+on:
+  push:
+    branches-ignore: [main]
+    paths: ['web/**', 'tests/**', '.github/workflows/tests.yml', '.github/workflows/pages.yml']
+  pull_request:
+    paths: ['web/**', 'tests/**', '.github/workflows/tests.yml', '.github/workflows/pages.yml']
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: tests
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx playwright install --with-deps --only-shell chromium
+      - run: npm test
