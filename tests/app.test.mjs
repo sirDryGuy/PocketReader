@@ -121,7 +121,12 @@ test('the iPhone voice reads sentence after sentence, pauses, and the place is k
 test('after one visit the app opens with no internet', async () => {
   const { context, page, errors } = await phone({ blockOutside: false });
   await openLibrary(page);
-  await page.waitForFunction(async () => (await navigator.serviceWorker.getRegistration())?.active?.state === 'activated', null, { timeout: 30000 });
+  // Wait for the offline helper (service worker) to finish saving the app's files.
+  const ready = await page.evaluate(() => Promise.race([
+    navigator.serviceWorker.ready.then((r) => r.active?.state),
+    new Promise((r) => setTimeout(() => r('not ready after 30 s'), 30000)),
+  ]));
+  assert.ok(['activating', 'activated'].includes(ready), `offline helper: ${ready}`);
   // Open it again the way the Home Screen icon does (a plain visit, not a reload).
   await page.goto(base); // now loaded through the service worker
   await page.locator('#book-list li').first().waitFor();
