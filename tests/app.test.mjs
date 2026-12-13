@@ -120,10 +120,12 @@ test('after one visit the app opens with no internet', async () => {
   const { context, page, errors } = await phone();
   await openLibrary(page);
   await page.waitForFunction(async () => (await navigator.serviceWorker.getRegistration())?.active?.state === 'activated', null, { timeout: 30000 });
-  await page.reload(); // now loaded through the service worker
+  // Open it again the way the Home Screen icon does (a plain visit, not a reload).
+  await page.goto(base); // now loaded through the service worker
   await page.locator('#book-list li').first().waitFor();
+  assert.ok(await page.evaluate(() => !!navigator.serviceWorker.controller), 'the offline helper is not in charge of the page');
   await context.setOffline(true);
-  await page.reload();
+  await page.goto(base);
   await page.locator('#book-list li').first().waitFor({ timeout: 15000 });
   assert.equal(await page.locator('#app-version').textContent(), `v${version}`);
   assert.deepEqual(errors, []);
