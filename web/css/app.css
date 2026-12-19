@@ -98,6 +98,13 @@ button { font: inherit; color: inherit; }
   padding: 16px 16px calc(env(safe-area-inset-bottom) + 24px);
 }
 
+.snap-btn {
+  width: 100%; display: flex; align-items: center; gap: 14px; text-align: left; margin-bottom: 12px;
+  padding: 14px 16px; border-radius: 16px; border: 0; background: var(--accent); color: #fff; font: inherit; box-shadow: var(--shadow);
+}
+.snap-btn .sub { display: block; font-size: 13px; opacity: .85; margin-top: 2px; }
+.snap-btn .add-ico { color: #fff; }
+.snap-btn:active { transform: scale(.98); }
 .add-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 18px; }
 .add-btn {
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px;
@@ -257,7 +264,7 @@ input[type=range] { width: 100%; accent-color: var(--accent); margin: 6px 0 8px;
 .timeline input[type=range] { z-index: 1; }
 .slider-row { gap: 10px; }
 #page-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#time-left { flex: none; }
+#time-left { flex: none; cursor: pointer; background: none; border: 0; padding: 0; font: inherit; color: inherit; text-decoration: underline dotted; text-underline-offset: 3px; }
 .buttons { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .round, .play, .pill {
   border: 0; cursor: pointer; display: grid; place-items: center;
@@ -278,6 +285,14 @@ input[type=range] { width: 100%; accent-color: var(--accent); margin: 6px 0 8px;
   border: 3px solid transparent; border-top-color: var(--accent); animation: spin 1s linear infinite;
   pointer-events: none;
 }
+/* When how far along it is is known, the ring fills up instead of spinning: a full circle is ready. */
+.play.making.known::after, .car-play.making.known::after {
+  border: 0; animation: none;
+  background: conic-gradient(var(--accent) var(--p, 0turn), var(--line) 0);
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 calc(100% - 4px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 4px), #000 calc(100% - 4px));
+}
+.car-play.making.known::after { background: conic-gradient(#fff var(--p, 0turn), rgba(255,255,255,.3) 0); }
 .pill {
   min-width: 56px; height: 36px; padding: 0 14px; border-radius: 18px;
   background: var(--surface); border: 1px solid var(--line); font-size: 15px; font-weight: 600;
@@ -342,7 +357,13 @@ input[type=range] { width: 100%; accent-color: var(--accent); margin: 6px 0 8px;
 .definition .example { color: var(--muted); font-size: 14px; margin-top: 2px; }
 
 .busy { position: fixed; inset: 0; z-index: 40; background: rgba(0,0,0,.35); display: grid; place-items: center; }
-.busy-box { background: var(--surface); padding: 20px 24px; border-radius: 16px; display: flex; gap: 14px; align-items: center; max-width: 80vw; box-shadow: var(--shadow); }
+.busy-box { background: var(--surface); padding: 20px 24px 16px; border-radius: 16px; display: flex; flex-direction: column; gap: 10px; width: min(320px, 80vw); box-shadow: var(--shadow); }
+.busy-box .busy-track { margin: 0; }
+.busy-left { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; min-height: 16px; }
+/* The bar under the status line while audio, the voice or a page is being made ready. */
+.status-bar { height: 4px; background: var(--line); border-radius: 2px; overflow: hidden; margin: 0 auto 6px; max-width: 260px; }
+.inline-bar { margin: 8px auto 0; }
+.status-bar > div { height: 100%; width: 0; background: var(--accent); border-radius: 2px; transition: width .3s linear; }
 .spinner { width: 24px; height: 24px; border: 3px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; flex: none; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
@@ -547,3 +568,28 @@ input[type=range] { width: 100%; accent-color: var(--accent); margin: 6px 0 8px;
 .goal-box { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; margin-bottom: 14px; display: grid; gap: 8px; }
 .goal-box p { margin: 0; }
 .goal-box .seg-btn { justify-self: start; }
+
+/* Read-along for kids: big calm words, the word being read lights up, only the main buttons */
+#reader.kids .page-text { font-family: ui-rounded, 'SF Pro Rounded', system-ui, sans-serif; font-size: 30px; line-height: 1.75; letter-spacing: .01em; }
+#reader.kids[data-kids-size="bigger"] .page-text { font-size: 38px; }
+#reader.kids[data-kids-size="huge"] .page-text { font-size: 48px; line-height: 1.6; }
+#reader.kids .page-text .s.on { background: rgba(255, 213, 74, .16); box-shadow: none; }
+#reader.kids .page-text .w.now { background: #ffd54a; color: #222; box-shadow: 0 0 0 3px #ffd54a; border-radius: 6px; }
+#reader.kids .page-text .said { background: #a5d8ff; color: #222; border-radius: 6px; box-shadow: 0 0 0 3px #a5d8ff; }
+#reader.kids #audio-ring, #reader.kids #music-btn, #reader.kids #download-btn, #reader.kids #speed-btn,
+#reader.kids #chapter-label, #reader.kids #time-left, #reader.kids #chapter-ticks { visibility: hidden; }
+#reader.kids #prev-btn, #reader.kids #next-btn { transform: scale(1.15); }
+
+/* Story so far and the highlight review */
+.recap blockquote { margin: 8px 0 12px; padding: 10px 14px; border-left: 3px solid var(--accent); background: var(--accent-soft); border-radius: 0 10px 10px 0; font-family: var(--reading-font, Georgia, serif); line-height: 1.5; }
+.recap blockquote .sub { display: block; margin-top: 6px; font-family: system-ui, sans-serif; font-size: 14px; color: var(--muted); }
+.recap .recap-h { font-weight: 600; margin: 14px 0 4px; }
+.review-card { background: var(--accent-soft); }
+
+/* Learning a language: the translation under each sentence */
+.page-text .tr { display: block; margin: 2px 0 10px; font-size: .82em; font-style: italic; color: var(--muted); line-height: 1.45; }
+
+/* Hand off: the code, big enough to scan from across a table */
+.handoff svg { display: block; width: min(78vw, 320px); height: auto; margin: 4px auto 8px; background: #fff; border-radius: 12px; padding: 6px; box-sizing: border-box; }
+.handoff p { text-align: center; }
+.scan-video { display: block; width: 100%; max-height: 52vh; object-fit: cover; border-radius: 14px; background: #000; }

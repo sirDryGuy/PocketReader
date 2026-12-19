@@ -4,6 +4,14 @@ import { order, assemble } from './text.js';
 const VENDOR = new URL('../vendor/tesseract/', import.meta.url).href;
 let workerP = null;
 let idleTimer = null;
+let progressFn = null; // the progress callback of the page being read now
+
+/** Tesseract's messages as one fraction: loading the reader is the first 15%, reading the rest. */
+function onMessage(m) {
+  if (!progressFn || typeof m?.progress !== 'number') return;
+  const f = /recogniz/i.test(m.status || '') ? 0.15 + 0.85 * m.progress : 0.15 * m.progress;
+  progressFn(Math.max(0, Math.min(1, f)));
+}
 
 function loadScript(src) {
   return new Promise((resolve, reject) => {
@@ -27,6 +35,7 @@ async function getWorker() {
         gzip: true,
         cacheMethod: 'none',
         workerBlobURL: false,
+        logger: onMessage,
       });
     })();
     workerP.catch(() => { workerP = null; });
@@ -45,7 +54,8 @@ function scheduleRelease() {
 }
 
 /** Recognizes the text on a canvas or image blob and returns it in reading order. */
-export async function recognize(image, width, height) {
+export async function recognize(image, width, height, onProgress) {
+  progressFn = onProgress || null;
   const worker = await getWorker();
   try {
     const { data } = await worker.recognize(image, {}, { text: true, blocks: true });
@@ -68,6 +78,7 @@ export async function recognize(image, width, height) {
     if (!lines.length) return (data.text || '').trim();
     return assemble(order(lines));
   } finally {
+    if (progressFn === onProgress) progressFn = null;
     scheduleRelease();
   }
 }
