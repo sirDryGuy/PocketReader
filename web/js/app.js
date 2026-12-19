@@ -1,7 +1,7 @@
 import * as books from './books.js';
 import * as db from './db.js';
 import { Reader } from './player.js';
-import { BUILT_IN_VOICES, SYSTEM_VOICE, voiceById, downloadedVoiceIds, removeVoice, voicesIn, sameLanguage, LANGUAGES } from './voices.js';
+import { BUILT_IN_VOICES, SYSTEM_VOICE, voiceById, downloadedVoiceIds, removeVoice, voicesIn, sameLanguage, LANGUAGES, CAST_VOICE } from './voices.js';
 import { detectLanguage } from './language.js';
 import { fileToCanvas, detectCorners, straighten, cleanUp, canvasToBlob } from './imaging.js';
 import { recognize } from './ocr.js';
@@ -21,9 +21,13 @@ import * as stats from './stats.js';
 import { makeBackup, readBackup, restore } from './backup.js';
 import { pronunciationFixes } from './text.js';
 import { quoteCard } from './quote.js';
-import { findNames } from './characters.js';
+import { findNames, guessGenders, pitchOf } from './characters.js';
 import { trainSettings, saveTrainSettings, trainProgress, resetTraining, speedAt, trainFraction, trainSummary, MIN_SPEED, MAX_SPEED } from './training.js';
 import { chime } from './audio-tweaks.js';
+import { dueMarks, schedule as scheduleReview, PER_DAY } from './review.js';
+import { fetchFeed, newItems } from './feeds.js';
+import { handoffData, handoffURL, readHandoff, findSameBook, applyHandoff, qrSVG, scanFrame } from './handoff.js';
+import { LANGS, langName, translateText, translatePage, usage as translateUsage, isOnDevice, DAILY_FREE, DAILY_WITH_EMAIL } from './translate.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {
@@ -84,9 +88,69 @@ function show(id) {
   for (const s of document.querySelectorAll('.screen')) s.hidden = s.id !== id;
 }
 
-function busy(text) {
+// ---------------- Progress ----------------
+// Anything that makes you wait shows a bar and roughly how long is left, never just a spinning
+// circle. When the real progress is known (bytes downloaded, pages read) the bar shows it; when it
+// isn't (waiting on a website), the bar moves on an estimate of how long that usually takes.
+
+const busyState = { stage: '', t0: 0, f: null, expect: 4, timer: 0 };
+
+/** A short "how long is left": "12 s", "3 min". */
+function fmtLeft(secs) {
+  if (secs < 60) return `${Math.max(1, Math.ceil(secs))} s`;
+  return fmtTime(secs);
+}
+
+/**
+ * The waiting box. `f` is the fraction done (0–1) when known; `expect` is about how many seconds
+ * the job usually takes, for the estimate when it isn't. busy(null) closes it.
+ */
+function busy(text, f = null, expect) {
+  clearInterval(busyState.timer);
   $('#busy').hidden = !text;
-  if (text) $('#busy-text').textContent = text;
+  if (!text) { busyState.stage = ''; return; }
+  // A new job (not just new numbers in the same message) starts the clock again.
+  const stage = text.replace(/[\d.,]+\s*(%|MB)?/g, '#');
+  if (stage !== busyState.stage) { busyState.stage = stage; busyState.t0 = performance.now(); busyState.expect = expect || 4; busyState.last = null; }
+  else if (expect) busyState.expect = expect;
+  busyState.f = typeof f === 'number' && isFinite(f) ? Math.max(0, Math.min(1, f)) : null;
+  // The same job never goes backwards (some report their steps out of order).
+  if (stage === busyState.stage && busyState.f != null && busyState.last != null) busyState.f = Math.max(busyState.f, busyState.last);
+  busyState.last = busyState.f;
+  $('#busy-text').textContent = text;
+  drawBusy();
+  busyState.timer = setInterval(drawBusy, 250);
+}
+
+/** A small bar that moves on an estimate (about `expect` seconds), for waits shown in a page. */
+function estimateBar(expect) {
+  const fill = el('div');
+  const bar = el('div', { class: 'status-bar inline-bar', role: 'progressbar' }, fill);
+  const t0 = performance.now();
+  const tick = () => {
+    const secs = (performance.now() - t0) / 1000;
+    if (!bar.isConnected && secs > 1) return;
+    fill.style.width = `${(92 * (1 - Math.exp((-1.6 * secs) / expect))).toFixed(1)}%`;
+    setTimeout(tick, 250);
+  };
+  tick();
+  return bar;
+}
+
+function drawBusy() {
+  const { f, t0, expect } = busyState;
+  const secs = (performance.now() - t0) / 1000;
+  let shown, left;
+  if (f != null) {
+    shown = f;
+    left = f >= 0.03 && secs > 1 ? `${Math.round(f * 100)}% · about ${fmtLeft((secs * (1 - f)) / f)} left` : `${Math.round(f * 100)}%`;
+  } else {
+    // An estimate: quick at first, slowing as it nears the end, never quite full until it's done.
+    shown = 0.92 * (1 - Math.exp((-1.6 * secs) / expect));
+    left = secs < expect ? `About ${fmtLeft(expect - secs)} left` : secs < expect * 3 ? 'Almost done…' : 'Taking longer than usual…';
+  }
+  $('#busy-bar').style.width = `${(shown * 100).toFixed(1)}%`;
+  $('#busy-left').textContent = left;
 }
 
 // ---------------- Sheets ----------------
@@ -302,6 +366,8 @@ async function renderLibrary() {
   for (const b of shown) list.append(bookRow(b));
 
   renderDownloads();
+  renderReviewCard(all);
+  checkFeedsSoon();
   const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone;
   $('#install-hint').hidden = standalone || !/iPhone|iPad|iPod/.test(navigator.userAgent);
 }
@@ -395,7 +461,7 @@ $('#pick-pdf').addEventListener('change', async (e) => {
   const name = file.name || '';
   const kind = /\.epub$/i.test(name) || file.type === 'application/epub+zip' ? 'epub'
     : /\.txt$/i.test(name) || file.type === 'text/plain' ? 'text' : 'pdf';
-  busy(kind === 'pdf' ? 'Opening PDF…' : 'Opening book…');
+  busy(kind === 'pdf' ? 'Opening PDF…' : 'Opening book…', null, 3);
   try {
     let b;
     if (kind === 'pdf') b = await books.addPDF(file);
@@ -414,6 +480,285 @@ $('#pick-pdf').addEventListener('change', async (e) => {
   }
 });
 
+// ---------------- Daily highlight review ----------------
+
+function renderReviewCard(all) {
+  const due = settingsNow().review === false ? [] : dueMarks(all);
+  $('#review-card').hidden = !due.length;
+  if (due.length) $('#review-text').textContent = `${due.length} ${due.length === 1 ? 'highlight' : 'highlights'} to look back on · a minute or two`;
+}
+$('#review-card').addEventListener('click', () => reviewHighlights());
+
+/** Goes through today's highlights one by one: hear it, remember it, or see it again soon. */
+async function reviewHighlights() {
+  const all = await books.listBooks();
+  const due = dueMarks(all);
+  if (!due.length) {
+    const any = all.some((b) => b.marks?.some((m) => m.highlight || m.note));
+    return toast(any ? 'Nothing to review today. Your highlights come back on their own, spaced out so they stick.'
+      : 'No highlights yet. Press and hold a sentence in a book to highlight it, and it comes back here to review.');
+  }
+  let done = 0;
+  for (let k = 0; k < due.length; k++) {
+    const { book, mark } = due[k];
+    const body = el('div', { class: 'recap' },
+      el('p', { class: 'muted small' }, `${k + 1} of ${due.length} · ${book.title}, page ${mark.page + 1}`),
+      el('blockquote', {}, `“${mark.text}”`, mark.note ? el('span', { class: 'sub' }, `Your note: ${mark.note}`) : null));
+    let v;
+    do {
+      v = await sheet({
+        title: 'Look back',
+        body,
+        items: [
+          { label: 'Read it to me', value: 'hear' },
+          { label: 'I remember it', sub: 'Comes back later, further apart each time', value: 'yes' },
+          { label: 'Show me again tomorrow', value: 'again' },
+          { label: 'Open it in the book', value: 'open' },
+        ],
+        closeLabel: 'Done for today',
+      });
+      if (v === 'hear' && window.speechSynthesis) {
+        speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(`${mark.text.replace(/[.!?…]+$/, '')}.${mark.note ? ` Your note: ${mark.note}` : ''}`);
+        const sv = reader.systemVoice();
+        if (sv) { u.voice = sv; u.lang = sv.lang; }
+        speechSynthesis.speak(u);
+      }
+    } while (v === 'hear');
+    if (!v) break;
+    const days = scheduleReview(mark, v !== 'again');
+    await books.saveBook(book);
+    done++;
+    if (v === 'open') { await openBook(book.id, { recap: false }); return reader.goTo(mark.page, mark.sentence); }
+    if (k === due.length - 1) notice(`Done for today. ${done === 1 ? 'It comes' : 'They come'} back in ${days === 1 ? 'a day' : `${days} days`} or so.`, 4000);
+  }
+  renderLibrary();
+}
+
+// ---------------- Feeds ----------------
+// Blogs and news sites you follow: new posts become short books in Up next. Checked when the library
+// opens (at most once an hour), or now from the Feeds menu.
+
+const feedList = () => settingsNow().feeds || [];
+const saveFeeds = (list) => saveSettings({ feeds: list });
+let feedsChecking = false;
+
+/** A post as a book: its text from the feed, or the full article when the feed only has a summary. */
+async function feedBook(feed, item) {
+  const esc = (t) => t.replace(/</g, '&lt;');
+  const wrap = (body) => `<html><head><title>${esc(item.title)}</title></head><body><article><h1>${esc(item.title)}</h1>${body}</article></body></html>`;
+  let parsed = readArticle(wrap(/<[a-z][\s\S]*>/i.test(item.html) ? item.html : `<p>${esc(item.html)}</p>`), item.link);
+  const len = parsed.sections[0].paragraphs.join(' ').length;
+  if (len < 800 && item.link) {
+    try {
+      const r = await fetch(item.link, { mode: 'cors' });
+      if (r.ok) { const full = readArticle(await r.text(), item.link); if (full.sections[0].paragraphs.join(' ').length > len * 1.5) parsed = full; }
+    } catch {}
+  }
+  parsed.title = item.title;
+  parsed.author = item.author || feed.title;
+  return books.addTextBook(parsed, { from: 'feed', url: item.link, feed: feed.url, shelf: 'want' });
+}
+
+/** Looks for new posts in every feed. Returns how many were added. */
+async function checkFeeds({ quiet = false } = {}) {
+  if (feedsChecking || !feedList().length) return 0;
+  feedsChecking = true;
+  let added = 0;
+  const names = [];
+  try {
+    const list = feedList();
+    for (let k = 0; k < list.length; k++) {
+      const f = list[k];
+      if (!quiet) busy('Checking your feeds…', k / list.length);
+      try {
+        const got = await fetchFeed(f.url);
+        const fresh = newItems(got, f.seen, f.seen?.length ? 5 : 3);
+        for (const item of fresh.reverse()) { // oldest first, so Up next is in order
+          const b = await feedBook({ ...f, title: f.title || got.title }, item);
+          upNext.add(b.id);
+          added++;
+        }
+        if (fresh.length) names.push(f.title || got.title);
+        f.seen = [...new Set([...got.items.map((x) => x.id), ...(f.seen || [])])].slice(0, 300);
+        f.last = Date.now();
+        f.error = null;
+      } catch (e) { f.error = e.message; }
+    }
+    saveFeeds(list);
+  } finally {
+    feedsChecking = false;
+    if (!quiet) busy(null);
+  }
+  if (added) { notice(`${added} new ${added === 1 ? 'post' : 'posts'} from ${names.join(', ')} in Up next`, 4500); renderLibrary(); }
+  return added;
+}
+
+/** When the library opens: new posts, at most once an hour. */
+function checkFeedsSoon() {
+  const due = feedList().some((f) => !f.last || Date.now() - f.last > 3600e3);
+  if (due && navigator.onLine !== false) setTimeout(() => checkFeeds({ quiet: true }).catch(() => {}), 1500);
+}
+
+async function feedsMenu() {
+  const list = feedList();
+  const v = await sheet({
+    title: 'Feeds',
+    text: 'Follow blogs and news sites. Their new posts arrive in Up next as short books, ready to listen to. Use Get ready to listen to make their audio ahead.',
+    items: [
+      { label: 'Add a feed…', sub: 'A site’s address or its feed (RSS, Atom)', value: 'add' },
+      list.length ? { label: 'Check for new posts now', value: 'check' } : null,
+      ...list.map((f, i) => ({ label: f.title || f.url, sub: f.error ? `Couldn’t check: ${f.error}` : f.last ? `Checked ${new Date(f.last).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })}` : 'Not checked yet', value: 'f' + i })),
+    ],
+    closeLabel: 'Done',
+  });
+  if (v === 'add') return addFeed();
+  if (v === 'check') { const n = await checkFeeds(); if (!n) toast('No new posts.'); return; }
+  if (v?.startsWith('f')) {
+    const f = list[+v.slice(1)];
+    const w = await sheet({ title: f.title || f.url, text: f.url, items: [{ label: 'Stop following', danger: true, value: 'rm' }] });
+    if (w === 'rm') { saveFeeds(list.filter((x) => x !== f)); notice(`Stopped following ${f.title || f.url}`); }
+    return feedsMenu();
+  }
+}
+
+async function addFeed(prefill = '') {
+  const url = await sheet({ title: 'Add a feed', text: 'Type or paste a website’s address, like a blog or news site. Pocket Reader finds its feed.', input: 'example.com/blog', inputType: 'url', inputValue: prefill, okLabel: 'Follow' });
+  if (!url?.trim()) return;
+  busy('Finding the feed…', null, 5);
+  let got;
+  try { got = await fetchFeed(url); } catch (e) { busy(null); return toast(navigator.onLine === false ? 'You’re offline. Connect to the internet to add a feed.' : e.message); }
+  busy(null);
+  const list = feedList();
+  if (list.some((f) => f.url === got.url)) return toast(`You already follow ${got.title}.`);
+  const fresh = got.items.slice(0, 3);
+  list.push({ url: got.url, title: got.title, seen: [], added: Date.now() });
+  saveFeeds(list);
+  const v = await sheet({
+    title: `Following ${got.title}`,
+    text: `${got.items.length} recent ${got.items.length === 1 ? 'post' : 'posts'}.${got.relayed ? ' This site only shares its feed with websites, so it’s read through rss2json.com, a free feed reader.' : ''} ${fresh.length === 1 ? 'The newest one goes' : `The newest ${fresh.length} go`} into Up next now, and new ones arrive as they’re posted.`,
+    items: [{ label: 'Add them to Up next', value: 'go' }, { label: 'Only new posts from now on', value: 'later' }],
+  });
+  if (v === 'later') { list[list.length - 1].seen = got.items.map((x) => x.id); list[list.length - 1].last = Date.now(); saveFeeds(list); return; }
+  await checkFeeds();
+}
+
+// ---------------- Hand off to another device ----------------
+
+const appBase = () => location.origin + location.pathname.replace(/index\.html$/, '');
+
+async function handoffMenu() {
+  const b = reader.book;
+  if (!b) return;
+  if (reader.playing) reader.pause();
+  reader.savePosition();
+  const data = handoffData(b, reader.rate);
+  const url = await handoffURL(data, appBase());
+  const svg = await qrSVG(url);
+  const cut = (await readHandoff(url))?.cut || 0;
+  const canGet = !!data.src;
+  const body = el('div', { class: 'handoff' }, svg,
+    el('p', { class: 'muted small' }, `Page ${b.page + 1}, ${data.m.length} ${data.m.length === 1 ? 'mark' : 'marks'}${cut ? ` (the oldest ${cut} left out to keep the code small)` : ''}, at ${speedLabel(data.r)}.`));
+  const v = await sheet({
+    title: 'Carry on on another device',
+    text: `On the other iPhone or iPad, open Pocket Reader, then ⋯ › Scan a hand-off code, and point it at this code. ${canGet ? 'It gets the book there too.' : 'That device needs this book already (open the same file there); the place and marks are then moved over.'}`,
+    body,
+    items: [
+      navigator.share ? { label: 'Send the link instead', sub: 'By AirDrop, Messages or email', value: 'share' } : null,
+      { label: 'Copy the link', value: 'copy' },
+    ],
+    closeLabel: 'Done',
+  });
+  if (v === 'share') navigator.share({ title: b.title, text: `Carry on “${b.title}” in Pocket Reader`, url }).catch(() => {});
+  else if (v === 'copy') { try { await navigator.clipboard.writeText(url); notice('Copied'); } catch { toast('Couldn’t copy on this phone.'); } }
+}
+
+/** The camera, looking for a hand-off code. */
+async function scanHandoff() {
+  if (!navigator.mediaDevices?.getUserMedia) return toast('This browser can’t use the camera. Open the link from the other device instead (Send the link).');
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false }); } catch (e) {
+    return toast('Pocket Reader needs the camera to scan the code. Allow it in Settings › Safari › Camera, or send the link from the other device instead.');
+  }
+  const video = el('video', { class: 'scan-video', playsinline: '', muted: '', autoplay: '' });
+  video.srcObject = stream;
+  video.play().catch(() => {});
+  const canvas = document.createElement('canvas');
+  let found = null, stop = false;
+  const look = async () => {
+    if (stop) return;
+    if (video.videoWidth) {
+      const w = 480, h = Math.round((video.videoHeight / video.videoWidth) * w);
+      canvas.width = w; canvas.height = h;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(video, 0, 0, w, h);
+      const code = await scanFrame(ctx.getImageData(0, 0, w, h)).catch(() => null);
+      if (code && (await readHandoff(code))) { found = code; return closeSheet('found'); }
+    }
+    setTimeout(look, 180);
+  };
+  look();
+  const v = await sheet({ title: 'Scan a hand-off code', text: 'Point the camera at the code on the other device: ⋯ › Hand off to another device.', body: video, closeLabel: 'Cancel' });
+  stop = true;
+  for (const t of stream.getTracks()) t.stop();
+  if (v === 'found' && found) await receiveHandoff(await readHandoff(found));
+}
+
+async function receiveHandoff(d) {
+  let all = await books.listBooks();
+  let b = findSameBook(all, d);
+  if (!b && d.src) {
+    const ok = await sheet({ title: `Carry on “${d.t}”`, text: `${d.a ? d.a + ' · ' : ''}Page ${d.p + 1}. It isn’t on this device yet: get it now?`, items: [{ label: 'Get the book', value: 'get' }] });
+    if (ok !== 'get') return;
+    try {
+      if (d.src.k === 'url') {
+        await addArticle(d.src.id);
+      } else {
+        busy('Downloading the book…', 0);
+        const got = await store.download({ source: d.src.k === 'se' ? 'se' : 'ia', id: d.src.id, title: d.t, author: d.a }, (f) => busy('Downloading the book…', f, 8));
+        busy('Preparing the book…', null, 3);
+        const parsed = got.kind === 'epub' ? readEpub(got.bytes) : readPlainText(store.decodeText(got.bytes, got.latin1), d.t);
+        parsed.title = d.t;
+        if (!parsed.author) parsed.author = d.a;
+        await books.addTextBook(parsed, { from: d.src.k === 'se' ? 'standardebooks' : 'gutenberg', sourceId: d.src.id });
+        busy(null);
+      }
+    } catch (e) { busy(null); return toast(`Couldn’t get the book. ${e.message || ''}`); }
+    all = await books.listBooks();
+    b = findSameBook(all, d) || all.find((x) => x.sourceId === d.src.id || x.url === d.src.id);
+  }
+  if (!b) {
+    // Kept until the same book is added here.
+    saveSettings({ pendingHandoffs: [...(settingsNow().pendingHandoffs || []).filter((x) => x.t !== d.t), d].slice(-10) });
+    return toast(`“${d.t}” isn’t on this device. Add the same book here (open the same file), and your place and marks move over by themselves.`);
+  }
+  await placeHandoff(b, d);
+}
+
+async function placeHandoff(b, d) {
+  if (reader.book?.id === b.id) { reader.close(); b = await books.getBook(b.id); }
+  const texts = new Map();
+  for (const [page] of d.m || []) if (!texts.has(page)) texts.set(page, pageContentFor(await books.pageText(b, page, false).catch(() => '')));
+  const added = applyHandoff(b, d, (page, sentence) => {
+    const c = texts.get(page);
+    return c?.sentences[sentence] ? sentenceText(c, sentence).slice(0, 400) : '';
+  });
+  await books.saveBook(b);
+  await openBook(b.id, { recap: false });
+  notice(`Carrying on from page ${d.p + 1}${added ? ` · ${added} ${added === 1 ? 'mark' : 'marks'} added` : ''}`, 4000);
+}
+const pageContentFor = (text) => pageContent(text || '');
+
+/** A book was just added: a hand-off waiting for it moves over now. */
+async function pendingHandoffFor(b) {
+  const list = settingsNow().pendingHandoffs || [];
+  const d = list.find((x) => findSameBook([b], x));
+  if (!d) return false;
+  saveSettings({ pendingHandoffs: list.filter((x) => x !== d) });
+  await placeHandoff(b, d);
+  return true;
+}
+
 // ---------------- Free books ----------------
 
 let storeSearch = 0;
@@ -431,7 +776,7 @@ $('#store-form').addEventListener('submit', (e) => {
 async function runStoreSearch(q) {
   const n = ++storeSearch;
   const list = $('#store-list');
-  $('#store-note').textContent = q ? `Searching for “${q}”…` : 'Loading popular books…';
+  $('#store-note').replaceChildren(q ? `Searching for “${q}”…` : 'Loading popular books…', estimateBar(5));
   list.replaceChildren();
   let results;
   try {
@@ -469,8 +814,8 @@ async function getFreeBook(r) {
   if (ok !== 'add') return;
   busy('Downloading…');
   try {
-    const got = await store.download(r, (f, bytes) => busy(f == null ? `Downloading… ${(bytes / 1e6).toFixed(1)} MB` : `Downloading… ${Math.round(f * 100)}%`));
-    busy('Preparing the book…');
+    const got = await store.download(r, (f, bytes) => busy(f == null ? `Downloading… ${(bytes / 1e6).toFixed(1)} MB` : 'Downloading the book…', f, 8));
+    busy('Preparing the book…', null, 3);
     const parsed = got.kind === 'epub' ? readEpub(got.bytes) : readPlainText(store.decodeText(got.bytes, got.latin1), r.title);
     if (!parsed.title || parsed.title === 'Untitled book') parsed.title = r.title;
     if (!parsed.author) parsed.author = r.author;
@@ -493,9 +838,11 @@ $('#article-btn').addEventListener('click', async () => {
     items: [
       navigator.clipboard?.readText ? { label: 'Add what I copied', sub: 'A link or text you copied in another app', value: '__clip' } : null,
       { label: 'Send to Pocket Reader from other apps…', sub: 'How to add links and text in a couple of taps', value: '__how' },
+      { label: 'Follow a blog or news site…', sub: 'New posts arrive in Up next', value: '__feed' },
     ],
   });
   if (v === '__clip') return addFromClipboard();
+  if (v === '__feed') return addFeed();
   if (v === '__how') return sendHereGuide();
   if (!v || !v.trim()) return;
   return addLinkOrText(v);
@@ -540,6 +887,11 @@ async function sendHereGuide() {
 /** Opened with ?add=… (a link or text), or from Android's share menu (?url=, ?text=, ?title=). */
 async function addFromLaunch() {
   const q = new URLSearchParams(location.search);
+  if (q.get('handoff')) {
+    const d = await readHandoff(location.search);
+    history.replaceState(null, '', location.pathname);
+    if (d) { await receiveHandoff(d); return true; }
+  }
   const add = q.get('add') || q.get('url') || q.get('text');
   if (!add) return false;
   history.replaceState(null, '', location.pathname);
@@ -550,7 +902,7 @@ async function addFromLaunch() {
 }
 
 async function addArticle(url) {
-  busy('Getting the article…');
+  busy('Getting the article…', null, 6);
   let html = null;
   try {
     const res = await fetch(url, { mode: 'cors' });
@@ -588,6 +940,9 @@ $('#lib-menu-btn').addEventListener('click', async () => {
       { label: 'Check for updates', sub: `You have version ${APP_VERSION}`, value: 'update' },
       { label: 'Listening stats', value: 'stats' },
       { label: 'Word list…', sub: 'Words you looked up, and a quiz', value: 'words' },
+      { label: 'Review highlights…', sub: `Up to ${PER_DAY} a day, spaced out so they stick`, value: 'review' },
+      { label: 'Feeds…', sub: 'New posts from blogs and news sites, ready to listen to', value: 'feeds' },
+      { label: 'Scan a hand-off code…', sub: 'Carry on a book from another device', value: 'scanqr' },
       { label: 'Listening options…', sub: 'Voice boost, shorter pauses, chapter titles, bedtime', value: 'listen' },
       { label: 'Share all highlights and notes…', sub: 'One Markdown file for every book', value: 'marks' },
       { label: 'Back up my library', sub: 'Books, places, notes and settings in one file', value: 'backup' },
@@ -600,6 +955,9 @@ $('#lib-menu-btn').addEventListener('click', async () => {
   });
   if (!choice) return;
   if (choice === 'update') updateMenu();
+  else if (choice === 'review') reviewHighlights();
+  else if (choice === 'feeds') feedsMenu();
+  else if (choice === 'scanqr') scanHandoff();
   else if (choice === 'stats') openStats();
   else if (choice === 'words') wordsMenu();
   else if (choice === 'listen') listeningMenu();
@@ -630,7 +988,7 @@ $('#update-banner').addEventListener('click', () => updateMenu(latestUpdate));
 /** Checks the website for a newer version (unless `info` is already known) and offers to update. */
 async function updateMenu(info) {
   if (!info?.newer) {
-    busy('Checking for updates…');
+    busy('Checking for updates…', null, 3);
     try {
       info = await checkForUpdate();
       lastUpdateCheck = Date.now();
@@ -656,14 +1014,14 @@ async function installUpdate() {
   music.pause();
   ambient.pause();
   reader.savePosition();
-  busy('Downloading the update…');
+  busy('Downloading the update…', 0);
   try {
-    await downloadUpdate((f) => busy(`Downloading the update… ${Math.round(f * 100)}%`));
+    await downloadUpdate((f) => busy('Downloading the update…', f));
   } catch (e) {
     busy(null);
     return toast(`The update didn’t finish downloading, so nothing changed. ${e.message} Try again later.`);
   }
-  busy('Restarting…');
+  busy('Restarting…', null, 2);
   location.reload();
 }
 
@@ -690,9 +1048,11 @@ const lastBook = {
   set(id) { try { if (id) localStorage.setItem(LAST_BOOK, id); else localStorage.removeItem(LAST_BOOK); } catch {} },
 };
 
-async function openBook(id) {
+async function openBook(id, { recap = true } = {}) {
   const b = await books.getBook(id);
   if (!b) { if (lastBook.get() === id) lastBook.set(null); return; }
+  const away = b.opened ? Date.now() - b.opened : 0;
+  if (!b.opened && settingsNow().pendingHandoffs?.length && (await pendingHandoffFor(b))) return;
   lastBook.set(id);
   show('reader');
   $('#book-title').textContent = b.title;
@@ -701,15 +1061,145 @@ async function openBook(id) {
   $('#page-text').replaceChildren(el('div', { class: 'empty' }, 'Loading…'));
   $('#undo-jump').hidden = true;
   await reader.open(b);
+  applyKids();
   renderReader(true);
   checkReadySoon();
   checkLanguage(b);
+  // Back after a few days: a reminder of where the story got to.
+  if (recap && away > RECAP_AFTER && !b.finished && !b.snap && (b.page > 0 || b.sentence > 5) && settingsNow().recap !== false) storySoFar(true);
+}
+
+// ---------------- Read-along for kids ----------------
+// Big, calm text; each word lights up as it's read; tapping a word says just that word. Only play,
+// the pages and the sleep timer are shown, and the sleep timer starts by itself.
+
+function applyKids() {
+  const on = !!reader.book?.kids;
+  $('#reader').classList.toggle('kids', on);
+  $('#reader').dataset.kidsSize = reader.book?.kidsSize || 'big';
+}
+
+/** Says one word, slowly, with the iPhone voice (it starts at once), or the natural voice. */
+function kidsSay(word, target) {
+  target?.classList.add('said');
+  setTimeout(() => target?.classList.remove('said'), 700);
+  const wasPlaying = reader.playing;
+  if (wasPlaying) reader.pause();
+  if (window.speechSynthesis && reader.systemVoice()) {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(word);
+    const v = reader.systemVoice();
+    u.voice = v; u.lang = v.lang; u.rate = 0.75;
+    speechSynthesis.speak(u);
+  } else hearWord(word);
+}
+
+async function kidsMenu() {
+  const b = reader.book;
+  if (!b) return;
+  if (b.kids) {
+    const body = el('div', { class: 'look' });
+    segRow(body, 'Word size', [['big', 'Big'], ['bigger', 'Bigger'], ['huge', 'Huge']], () => b.kidsSize || 'big', (v) => { b.kidsSize = v; applyKids(); reader.savePosition(); });
+    segRow(body, 'Sleep timer when play is pressed', [[0, 'Off'], [10, '10 min'], [20, '20 min'], [30, '30 min']], () => b.kidsSleep ?? 20, (v) => { b.kidsSleep = v; reader.savePosition(); });
+    const v = await sheet({ title: 'Read-along for kids', text: 'Tap any word to hear it. Press and hold a sentence for the usual options.', body,
+      items: [{ label: 'Turn off read-along', danger: true, value: 'off' }], closeLabel: 'Done' });
+    if (v === 'off') { b.kids = false; reader.savePosition(); applyKids(); renderReader(true); }
+    return;
+  }
+  b.kids = true;
+  b.kidsSize ||= 'big';
+  reader.savePosition();
+  applyKids();
+  renderReader(true);
+  notice('Read-along is on. Tap any word to hear it.', 3500);
+}
+reader.addEventListener('change', () => {
+  // The sleep timer starts by itself in read-along.
+  const b = reader.book;
+  if (b?.kids && reader.playing && !reader.sleepEnd && !reader.sleepAtPageEnd && !reader.sleepAtChapterEnd && (b.kidsSleep ?? 20) > 0 && !reader.kidsTimerSet) {
+    reader.kidsTimerSet = true;
+    reader.setSleep(b.kidsSleep ?? 20);
+  }
+  if (!reader.playing) reader.kidsTimerSet = false;
+});
+
+// ---------------- Story so far ----------------
+// Coming back to a book after a few days: the chapter, your own highlights and notes from before
+// here, and the last few sentences you heard. Made from your own marks; nothing is sent anywhere.
+
+const RECAP_AFTER = 3 * 864e5;
+
+async function recapParts(b) {
+  const parts = [];
+  const ci = chapterAt(b, reader.page);
+  if (ci >= 0) parts.push({ kind: 'chapter', text: b.chapters[ci].title });
+  const marks = marksOf(b).filter((m) => (m.highlight || m.note) && (m.page < reader.page || (m.page === reader.page && m.sentence <= reader.sentence)));
+  for (const m of marks.slice(-3)) parts.push({ kind: 'mark', page: m.page, text: m.text, note: m.note });
+  // The last few sentences before here.
+  const back = await reader.positionBack(4);
+  const lines = [];
+  for (let p = back.page; p <= reader.page; p++) {
+    const c = await reader.content(p);
+    const from = p === back.page ? back.sentence : 0;
+    const to = p === reader.page ? reader.sentence : c.sentences.length;
+    for (let i = from; i < to; i++) lines.push(sentenceText(c, i).replace(/\s+/g, ' ').trim());
+  }
+  if (lines.length) parts.push({ kind: 'last', text: lines.join(' '), page: back.page, sentence: back.sentence });
+  return parts;
+}
+
+async function storySoFar(auto = false) {
+  const b = reader.book;
+  if (!b) return;
+  const parts = await recapParts(b);
+  if (reader.book !== b || (auto && reader.playing)) return;
+  const body = el('div', { class: 'recap' });
+  const pct = Math.round(((reader.page + 1) / b.pageCount) * 100);
+  body.append(el('p', { class: 'muted small' }, `Page ${reader.page + 1} of ${b.pageCount} · ${pct}% through${b.opened ? '' : ''}`));
+  const ch = parts.find((x) => x.kind === 'chapter');
+  if (ch) body.append(el('p', {}, el('b', {}, 'Chapter: '), ch.text));
+  const marks = parts.filter((x) => x.kind === 'mark');
+  if (marks.length) {
+    body.append(el('p', { class: 'recap-h' }, 'What you marked'));
+    for (const m of marks) body.append(el('blockquote', {}, `“${m.text.length > 220 ? m.text.slice(0, 218) + '…' : m.text}”`, m.note ? el('span', { class: 'sub' }, `Your note: ${m.note}`) : null));
+  }
+  const last = parts.find((x) => x.kind === 'last');
+  if (last) {
+    body.append(el('p', { class: 'recap-h' }, 'Where you left off'));
+    body.append(el('blockquote', {}, `…${last.text.length > 420 ? last.text.slice(-418) : last.text}`));
+  }
+  const v = await sheet({
+    title: auto ? `Welcome back to “${b.title}”` : 'Story so far',
+    body,
+    items: [
+      last ? { label: 'Hear the last part again', sub: 'Starts a few sentences back', value: 'again' } : null,
+      { label: 'Read this recap to me', sub: 'With the iPhone voice', value: 'speak' },
+      { label: 'Carry on listening', value: 'play' },
+      auto ? { label: 'Don’t show this again', sub: 'You can still find it in the book’s menu', value: 'never' } : null,
+    ],
+    closeLabel: auto ? 'Not now' : 'Close',
+  });
+  if (reader.book !== b) return;
+  if (v === 'again') { reader.goTo(last.page, last.sentence); reader.play(); }
+  else if (v === 'play') onPlayTap();
+  else if (v === 'never') saveSettings({ recap: false });
+  else if (v === 'speak' && window.speechSynthesis) {
+    const say = [ch ? `You're in the chapter: ${ch.text}.` : '', ...marks.map((m) => `You marked: ${m.text.replace(/[.!?…]+$/, '')}.${m.note ? ` Your note: ${m.note.replace(/[.!?…]+$/, '')}.` : ''}`),
+      last ? `You left off at: ${last.text}` : ''].filter(Boolean).join(' ');
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(say);
+    const sv = reader.systemVoice();
+    if (sv) { u.voice = sv; u.lang = sv.lang; }
+    speechSynthesis.speak(u);
+    notice('Reading the recap. Tap play to carry on with the book.', 4000);
+  }
 }
 
 /** The end of a book: on to the next book in Up next, or a moment to mark it. */
 async function onBookFinished() {
   const b = reader.book;
   if (!b) return;
+  if (b.snap) return setStatusFlash('End of the page. Tap “Snap the next page” to carry on.');
   upNext.remove(b.id);
   const all = await books.listBooks();
   let nextId = upNext.get().find((id) => all.some((x) => x.id === id));
@@ -809,15 +1299,33 @@ async function renderPageText() {
       if (/\n\s*\n/.test(between) && p.childNodes.length) { box.append(p); p = el('p'); }
       else if (between && p.childNodes.length) p.append(' ');
       const span = el('span', { class: 's', 'data-i': i }, c.text.slice(s.start, s.end));
-      span.addEventListener('click', () => { if (Date.now() - lastLongPress > 700) reader.tapSentence(i); });
+      span.addEventListener('click', (e) => {
+        if (Date.now() - lastLongPress <= 700) return;
+        // Read-along: a tapped word is said on its own.
+        if (reader.book?.kids) { const w = wordAt(span, e.clientX, e.clientY); if (w) return kidsSay(w, e.target.closest('.w') || span); }
+        reader.tapSentence(i);
+      });
       p.append(span);
       cursor = s.end;
     });
     box.append(p);
     showMarks();
+    if (reader.book?.bilingual?.on) showTranslations(page);
   }
   $('#page-scroll').scrollTop = 0;
   highlight(true);
+}
+
+/** Learning a language: each sentence's translation under it, once it's made. */
+async function showTranslations(page) {
+  const trs = await reader.translationsFor(page).catch(() => null);
+  if (!trs || reader.page !== page || shownPage !== page) return;
+  const box = $('#page-text');
+  box.classList.add('bilingual');
+  for (const span of box.querySelectorAll('.s')) {
+    const tr = trs[+span.dataset.i];
+    if (tr && !(span.nextSibling?.classList?.contains('tr'))) span.after(el('span', { class: 'tr', lang: reader.book.bilingual.to }, tr));
+  }
 }
 
 // ---------------- Bookmarks, highlights and notes ----------------
@@ -1081,7 +1589,7 @@ async function quiz() {
 async function lookUp(word, found = null) {
   const wasPlaying = reader.playing;
   if (wasPlaying) reader.pause();
-  busy(`Looking up “${word}”…`);
+  busy(`Looking up “${word}”…`, null, 3);
   let r = null, err = null;
   try { r = await define(word); } catch (e) { err = e; }
   busy(null);
@@ -1125,7 +1633,7 @@ function highlight(force) {
 // The word being spoken is highlighted too. The voice doesn't say exactly when each word starts, so
 // it's worked out from how far through the sentence the voice is, with longer words taking longer.
 
-const wordsOn = () => settingsNow().wordHighlight !== false;
+const wordsOn = () => !!reader.book?.kids || (settingsNow().wordHighlight !== false && !reader.bilingualSpeaks());
 
 function wrapWords(span) {
   if (span.querySelector('.w')) return [...span.querySelectorAll('.w')];
@@ -1215,26 +1723,93 @@ function renderReader(forcePage) {
   slider.max = b.pageCount;
   if (!sliding) { slider.value = reader.page + 1; setTimelineFill(reader.page); }
   renderTicks(b);
-  const left = reader.secondsLeft();
-  $('#time-left').textContent = left ? `${fmtTime(left)} left${b.stopAfterPage ? ` to p. ${b.stopAfterPage}` : ''}` : '';
+  $('#time-left').textContent = timeLeftLabel(b);
   const active = reader.playing || reader.buildTarget;
   const want = active ? 'pause' : 'play';
   if ($('#play-btn').dataset.state !== want) { $('#play-btn').innerHTML = icon(want, 32); $('#play-btn').dataset.state = want; }
   $('#play-btn').setAttribute('aria-label', active ? 'Pause' : 'Play');
-  $('#play-btn').classList.toggle('making', (reader.playing && reader.waiting && !reader.bridging) || !!reader.buildTarget);
+  renderProgress();
+  $('#snap-next').hidden = !b.snap || !$('#undo-jump').hidden || !$('#loop-pill').hidden;
   $('#speed-btn').textContent = (reader.trainRate != null ? '↗ ' : '') + speedLabel(reader.playRate());
   $('#speed-btn').classList.toggle('on', reader.trainRate != null);
   const sleepOn = reader.sleepEnd || reader.sleepAtPageEnd || reader.sleepAtChapterEnd;
   $('#sleep-btn').classList.toggle('on', !!sleepOn);
-  $('#sleep-text').textContent = reader.sleepEnd ? `${Math.ceil((reader.sleepEnd - Date.now()) / 60000)}m` : reader.sleepAtPageEnd ? 'Page' : reader.sleepAtChapterEnd ? 'Chapter' : '';
+  $('#sleep-text').textContent = reader.sleepAtClock ? clock(reader.sleepAtClock).replace(/\s?[ap]\.?m\.?$/i, '') : reader.sleepEnd ? `${Math.ceil((reader.sleepEnd - Date.now()) / 60000)}m` : reader.sleepAtPageEnd ? 'Page' : reader.sleepAtChapterEnd ? 'Chapter' : '';
   renderStatus();
 }
+
+// ---------------- Finish times ----------------
+// The time left can also show when it ends on the clock: tap it to switch.
+
+const clock = (t) => new Date(t).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+const TIME_MODES = ['left', 'clock', 'chapter', 'finish'];
+
+/** When the book is likely finished at the listening pace of the last two weeks (or the daily goal). */
+function finishDay(secsLeft) {
+  const perDay = Math.max(stats.summary().perDay, (goals().minutes || 20) * 60 * 0.5, 300);
+  const days = secsLeft / perDay;
+  if (days < 1) return 'today';
+  const d = new Date();
+  d.setDate(d.getDate() + Math.ceil(days - 0.25));
+  if (days < 6.5) return d.toLocaleDateString(undefined, { weekday: 'long' });
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function timeLeftLabel(b) {
+  const left = reader.secondsLeft();
+  if (!left) return '';
+  const to = b.stopAfterPage ? ` to p. ${b.stopAfterPage}` : '';
+  const mode = settingsNow().timeLabel || 'left';
+  if (mode === 'clock') return `Ends ${clock(Date.now() + left * 1000)}${to}`;
+  if (mode === 'chapter') {
+    const ch = reader.chapterSecondsLeft();
+    if (ch != null) return `Chapter ends ${clock(Date.now() + ch * 1000)}`;
+  }
+  if (mode === 'finish') { const d = finishDay(left); return d === 'today' ? 'Done today' : `Done by ${d}`; }
+  return `${fmtTime(left)} left${to}`;
+}
+
+$('#time-left').addEventListener('click', () => {
+  const b = reader.book;
+  if (!b) return;
+  let i = TIME_MODES.indexOf(settingsNow().timeLabel || 'left');
+  do i = (i + 1) % TIME_MODES.length; while (TIME_MODES[i] === 'chapter' && !b.chapters?.length);
+  saveSettings({ timeLabel: TIME_MODES[i] });
+  renderReader(false);
+  notice({ left: 'Time left to the end', clock: 'When the book ends if you keep listening', chapter: 'When this chapter ends if you keep listening',
+    finish: 'When you’ll finish, at your usual listening each day' }[TIME_MODES[i]], 2500);
+});
+
+/**
+ * While audio, the voice or a page image is being made ready: the play button's ring fills up and a
+ * bar under the status line shows how far along it is, with the time left in the status text.
+ */
+let progressTimer = 0;
+function renderProgress() {
+  const w = reader.book ? reader.waitProgress() : null;
+  const making = (reader.playing && reader.waiting && !reader.bridging) || !!reader.buildTarget || (!!w && w.what === 'voice' && reader.playing);
+  for (const btn of [$('#play-btn'), $('#car-play')]) {
+    btn.classList.toggle('making', making);
+    btn.classList.toggle('known', making && !!w);
+    if (w) btn.style.setProperty('--p', `${Math.max(0.02, w.f).toFixed(3)}turn`);
+  }
+  const bar = $('#status-bar');
+  bar.hidden = !w;
+  if (w) {
+    $('#status-fill').style.width = `${(w.f * 100).toFixed(1)}%`;
+    bar.setAttribute('aria-label', `${Math.round(w.f * 100)}% ready`);
+  }
+  // Keep it moving smoothly between the player's own updates.
+  if (w && !progressTimer) progressTimer = setInterval(() => { renderProgress(); renderStatus(); }, 400);
+  else if (!w && progressTimer) { clearInterval(progressTimer); progressTimer = 0; }
+}
+reader.addEventListener('progress', renderProgress);
 
 function renderStatus() {
   const st = $('#status');
   let text = reader.status;
   let warn = /Couldn|wrong|Tap play/.test(text || '');
-  if (reader.bridging && /^(Downloading|Loading) voice/.test(text || '')) text += ' · the iPhone voice reads meanwhile';
+  if (reader.bridging && /^(Downloading|Loading) voice|^Setting up the voice/.test(text || '')) text += ' · the iPhone voice reads meanwhile';
   if (reader.bridging && text === 'Preparing audio…') text = '';
   if (!text && reader.mode() === 'system' && reader.playing) text = 'iPhone voice: reading stops if the screen locks.';
   const busyMaking = reader.playing || reader.prepareTarget || reader.buildTarget;
@@ -1254,6 +1829,10 @@ function renderStatus() {
     else text = 'Preparing audio ahead…';
   }
   if (!text && reader.bridging) text = 'Reading with the iPhone voice while the natural voice gets ready…';
+  const w = reader.book ? reader.waitProgress() : null;
+  if (w && w.left != null && w.left >= 1 && text && !/left|starts in/.test(text) && (w.what === 'voice' || w.what === 'audio' || w.what === 'page')) {
+    text = text.replace(/…$/, '') + ` · about ${fmtLeft(w.left)} left`;
+  }
   st.textContent = text || '';
   st.classList.toggle('warn', warn);
 }
@@ -1661,11 +2240,21 @@ $('#sleep-btn').addEventListener('click', async () => {
       ...[5, 10, 15, 30, 45, 60, 90].map((m) => ({ label: `${m} minutes`, value: m })),
       { label: 'At the end of this page', value: 'page', check: reader.sleepAtPageEnd },
       reader.book.chapters?.length ? { label: 'At the end of this chapter', value: 'chapter', check: reader.sleepAtChapterEnd } : null,
+      { label: reader.sleepAtClock ? `At ${clock(reader.sleepAtClock)}` : 'At a time…', sub: 'Stop at, say, 11 pm', value: 'clock', check: !!reader.sleepAtClock },
       hasMotion() ? { label: 'Shake the phone for 10 more minutes', sub: shake ? 'On · works while the screen is on' : 'Off', value: 'shake', check: shake } : null,
     ],
   });
   if (v === 'off') reader.setSleep(null);
-  else if (v === 'more') reader.extendSleep(10);
+  else if (v === 'clock') {
+    const def = settingsNow().sleepClock || '23:00';
+    const t = await sheet({ title: 'Stop reading at', input: 'Time', inputType: 'time', inputValue: def, okLabel: 'Set' });
+    const m = t && /^(\d{1,2}):(\d{2})/.exec(t);
+    if (!m) return;
+    saveSettings({ sleepClock: t });
+    reader.setSleepAt(+m[1], +m[2]);
+    notice(`Reading stops at ${clock(reader.sleepAtClock)}`);
+    if (shake) askMotion();
+  } else if (v === 'more') reader.extendSleep(10);
   else if (v === 'shake') { saveSettings({ sleepShake: !shake }); if (!shake) askMotion(); }
   else if (v) { reader.setSleep(v); if (shake) askMotion(); }
 });
@@ -1755,7 +2344,11 @@ $('#reader-menu-btn').addEventListener('click', async () => {
     items: [
       { label: 'Chapters…', sub: b.selected ? `Reading ${b.selected.length} of ${b.chapters.length} chapters` : 'Pick which chapters to read', value: 'chapters' },
       { label: 'Bookmarks and notes…', sub: b.marks?.length ? `${b.marks.length} saved` : 'Press and hold a sentence to add one', value: 'marks' },
+      { label: 'Story so far…', sub: 'Your marks and the last part you heard', value: 'recap' },
+      { label: 'Learn a language…', sub: b.bilingual?.on ? `On · ${langName(b.bilingual.to)}` : 'Each sentence, then its translation', value: 'bilingual', check: !!b.bilingual?.on },
+      { label: 'Read-along for kids', sub: b.kids ? 'On · big words, tap a word to hear it' : 'Big words light up as they’re read', value: 'kids', check: !!b.kids },
       { label: 'Car mode', sub: 'Big buttons, easy to tap', value: 'car' },
+      { label: 'Hand off to another device…', sub: 'Carry on on your iPad or another phone', value: 'handoff' },
       { label: 'Add a chapter here', sub: `Starts a chapter at page ${reader.page + 1}`, value: 'addch' },
       neural ? { label: 'Get ready to listen…', sub: 'Make audio ahead so it plays with the screen locked', value: 'prepare' } : null,
       { label: 'Voice…', sub: neural ? voiceById(reader.voiceId)?.label : 'iPhone voice', value: 'voice' },
@@ -1780,6 +2373,10 @@ $('#reader-menu-btn').addEventListener('click', async () => {
   });
   if (v === 'download') openDownload();
   else if (v === 'marks') marksMenu();
+  else if (v === 'recap') storySoFar(false);
+  else if (v === 'bilingual') bilingualMenu();
+  else if (v === 'kids') kidsMenu();
+  else if (v === 'handoff') handoffMenu();
   else if (v === 'car') openCar();
   else if (v === 'stats') openStats();
   else if (v === 'pron') pronunciationMenu();
@@ -1921,8 +2518,6 @@ $('#loop-pill').addEventListener('click', () => { reader.stopRepeat(); notice('S
 
 // ---------------- Translate ----------------
 
-const LANGS = { en: 'English', es: 'Spanish', fr: 'French', de: 'German', it: 'Italian', pt: 'Portuguese', nl: 'Dutch', sv: 'Swedish', pl: 'Polish', ru: 'Russian', uk: 'Ukrainian', tr: 'Turkish', ar: 'Arabic', he: 'Hebrew', hi: 'Hindi', zh: 'Chinese', ja: 'Japanese', ko: 'Korean', vi: 'Vietnamese', id: 'Indonesian', el: 'Greek', cs: 'Czech', ro: 'Romanian', da: 'Danish', fi: 'Finnish', no: 'Norwegian' };
-const langName = (code) => LANGS[code] || code;
 /** The language to translate into: the one chosen, else the phone's language, else English or Spanish. */
 function translateTo(b) {
   const chosen = settingsNow().translateTo;
@@ -1933,28 +2528,9 @@ function translateTo(b) {
   return from === 'en' ? 'es' : 'en';
 }
 
-/** Translates with MyMemory (free, no account). Long text goes in pieces under its 500-byte limit. */
-async function translateText(text, from, to) {
-  const pieces = [];
-  let cur = '';
-  for (const w of text.split(/\s+/)) {
-    if (new TextEncoder().encode(cur + ' ' + w).length > 450 && cur) { pieces.push(cur); cur = w; } else cur = cur ? cur + ' ' + w : w;
-  }
-  if (cur) pieces.push(cur);
-  const out = [];
-  for (const q of pieces) {
-    const r = await fetch(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(q)}&langpair=${from}|${to}`);
-    if (!r.ok) throw new Error(`The translation service answered ${r.status}.`);
-    const j = await r.json();
-    if (Number(j.responseStatus) !== 200 || !j.responseData?.translatedText) throw new Error(j.responseDetails || 'No translation came back.');
-    out.push(j.responseData.translatedText);
-  }
-  return out.join(' ').replace(/&#39;/g, '’').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
-}
-
 async function translateMenu(b, text) {
   const from = b.lang || 'en', to = translateTo(b);
-  busy(`Translating into ${langName(to)}…`);
+  busy(`Translating into ${langName(to)}…`, null, Math.min(20, 2 + text.length / 400));
   let out;
   try { out = await translateText(text, from, to); } catch (e) {
     busy(null);
@@ -1987,6 +2563,216 @@ async function translateMenu(b, text) {
   }
 }
 
+// ---------------- Learning a language ----------------
+// Each sentence in the book's language, then its translation in a voice of that language (or the
+// other way round), with the translation shown under each sentence.
+
+async function bilingualMenu() {
+  const b = reader.book;
+  if (!b) return;
+  const from = b.lang || 'en';
+  const st = { to: translateTo(b), order: 'after', speak: true, ...(b.bilingual || {}), on: true };
+  const body = el('div', { class: 'look' });
+  segRow(body, 'Order', [['after', `${langName(from)} first`], ['before', `${langName(st.to)} first`]], () => st.order, (v) => { st.order = v; });
+  segRow(body, 'The translation', [[true, 'Read out and shown'], [false, 'Shown only']], () => st.speak, (v) => { st.speak = v; });
+  const dev = await isOnDevice(from, st.to);
+  const { used, limit } = translateUsage();
+  const where = dev ? 'Translated on this device.'
+    : `Translated by MyMemory, a free online service: ${Math.max(0, limit - used).toLocaleString()} of ${limit.toLocaleString()} characters left today (a page is about 1,800). Pages already translated are kept, so listening again is free.`;
+  const neural = reader.mode() === 'neural';
+  const voiceNote = neural && st.speak ? (voicesIn(st.to).length ? ` The translation is read by a ${langName(st.to)} natural voice (it downloads once).` : ` There’s no natural ${langName(st.to)} voice, so choose the iPhone voice for this book to hear it.`) : '';
+  const v = await sheet({
+    title: 'Learn a language',
+    text: `Each sentence, then its translation into ${langName(st.to)}. Pairs well with Repeat (press and hold a sentence) and the word list. ${where}${voiceNote}`,
+    body,
+    items: [
+      { label: b.bilingual?.on ? 'Save' : 'Start', value: 'go' },
+      { label: `Translate into: ${langName(st.to)}…`, value: 'lang' },
+      !dev && !settingsNow().translateEmail ? { label: 'Allow more translations a day…', sub: `${DAILY_WITH_EMAIL.toLocaleString()} instead of ${DAILY_FREE.toLocaleString()} characters, with your email address`, value: 'email' } : null,
+      b.bilingual?.on ? { label: 'Turn off', danger: true, value: 'off' } : null,
+    ],
+  });
+  if (!v || reader.book !== b) return;
+  if (v === 'lang') {
+    const code = await sheet({ title: 'Translate into', items: Object.entries(LANGS).filter(([c]) => c !== from).map(([c, n]) => ({ label: n, sub: voicesIn(c).length ? 'Natural voice available' : null, value: c, check: c === st.to })) });
+    if (code) { saveSettings({ translateTo: code }); b.bilingual = { ...st, to: code, on: !!b.bilingual?.on }; reader.savePosition(); }
+    return bilingualMenu();
+  }
+  if (v === 'email') {
+    const e = await sheet({ title: 'Your email address', text: 'MyMemory allows 10 times more translation a day when apps send an email address with it. It’s only sent to MyMemory, with each translation.', input: 'name@example.com', inputType: 'email', okLabel: 'Save' });
+    if (e && /\S+@\S+\.\S+/.test(e)) saveSettings({ translateEmail: e.trim() });
+    return bilingualMenu();
+  }
+  b.bilingual = v === 'off' ? { ...st, on: false } : st;
+  reader.savePosition();
+  await reader.refreshExtraVoice();
+  renderReader(true);
+  if (v === 'go') notice(st.speak ? `Each sentence, then ${langName(st.to)}. Press play.` : `${langName(st.to)} is shown under each sentence.`, 3500);
+}
+
+// ---------------- A voice for each character ----------------
+// Who says each quote is worked out from the text ("said Elizabeth", whose turn it is). Each main
+// character gets their own voice from one voice with many speakers in it, picked to suit men and
+// women; with the iPhone voice, the phone's other voices are used.
+
+const CAST_LINE = 'Well, I suppose that is perfectly true.';
+
+/** The book's people and whether each is a man or a woman (worked out once). */
+async function castPeople(b) {
+  if (!b.names || b.namesPages !== b.pageCount) {
+    busy('Finding the characters…', 0);
+    const list = await findNames(b.pageCount, (i) => books.pageText(b, i, false), (f) => busy('Finding the characters…', f * 0.6), () => reader.book !== b);
+    if (!list) { busy(null); return false; }
+    b.names = list;
+    b.namesPages = b.pageCount;
+  }
+  b.cast ||= {};
+  if (!b.cast.gender) {
+    busy('Finding the characters…', 0.6);
+    const top = b.names.slice(0, 24).map((x) => x.name);
+    b.cast.gender = await guessGenders(top, b.pageCount, (i) => books.pageText(b, i, false), (f) => busy('Finding the characters…', 0.6 + f * 0.4));
+  }
+  busy(null);
+  await books.saveBook(b);
+  return b.names.length > 0;
+}
+
+/** Sorts the speakers of the character voice into higher and lower voices, by listening to each once. */
+async function sortCastVoices() {
+  if (settingsNow().castPools) return true;
+  busy('Downloading the character voices…', 0);
+  const poll = setInterval(() => { const l = reader.loading; if (l) busy(l.f < 1 ? 'Downloading the character voices…' : 'Setting up the character voices…', l.f * 0.6); }, 300);
+  try { await reader.ensureDialogueVoice(); } catch (e) { clearInterval(poll); busy(null); toast(`Couldn’t download the character voices. ${e.message || ''}`); return false; }
+  clearInterval(poll);
+  const f = [], m = [];
+  const sids = Array.from({ length: 30 }, (_, k) => Math.round((k * (CAST_VOICE.speakers - 1)) / 29));
+  for (let k = 0; k < sids.length; k++) {
+    busy('Choosing voices for men and women…', 0.6 + (0.4 * k) / sids.length);
+    try {
+      const out = await reader.tts2.speak(CAST_LINE, 1, sids[k]);
+      const hz = pitchOf(out.pcm, out.sampleRate);
+      if (hz >= 165) f.push(sids[k]); else if (hz && hz <= 150) m.push(sids[k]);
+    } catch { break; }
+  }
+  busy(null);
+  saveSettings({ castPools: { f, m } });
+  return true;
+}
+
+/** Gives each main character a different voice that suits them. */
+function assignCast(b) {
+  const pools = settingsNow().castPools || { f: [], m: [] };
+  const used = new Set();
+  b.cast.people ||= {};
+  for (const { name } of b.names.slice(0, 16)) {
+    if (b.cast.people[name] != null) { used.add(b.cast.people[name]); continue; }
+    const g = b.cast.gender?.[name];
+    const pool = (g && pools[g]?.length ? pools[g] : [...pools.f, ...pools.m]);
+    const pick = pool.find((x) => !used.has(x)) ?? pool[used.size % Math.max(1, pool.length)];
+    if (pick != null) { b.cast.people[name] = pick; used.add(pick); }
+  }
+  // Someone the book doesn't name: a voice nobody else has.
+  b.cast.other = [...pools.f, ...pools.m].find((x) => !used.has(x)) ?? b.cast.other;
+}
+
+async function castMenu() {
+  const b = reader.book;
+  if (!b) return;
+  if ((b.lang || 'en') !== 'en' && reader.mode() === 'neural') return toast('Character voices are for books in English for now. With the iPhone voice they work in any language.');
+  if (!b.cast?.on) {
+    const neural = reader.mode() === 'neural';
+    const go = await sheet({
+      title: 'A voice for each character',
+      text: `Pocket Reader works out who says each line (“said Elizabeth”, or whose turn it is) and gives each main character their own voice${neural ? `. The character voices download once (about ${CAST_VOICE.size} MB) and use a little more of the phone’s memory` : ', from your iPhone’s voices'}. It’s a good guess, not perfect: you can change anyone’s voice.`,
+      items: [{ label: 'Turn on', value: 'on' }],
+    });
+    if (go !== 'on' || reader.book !== b) return;
+    if (!(await castPeople(b))) return toast('No characters found that come up often in this book.');
+    b.cast.on = true;
+    b.cast.v = (b.cast.v || 0) + 1;
+    await reader.refreshExtraVoice();
+    if (reader.mode() === 'neural' && !(await sortCastVoices())) { b.cast.on = false; await reader.refreshExtraVoice(); return; }
+    assignCast(b);
+    reader.savePosition();
+    await reader.refreshExtraVoice();
+  }
+  const g = (n) => ({ f: 'woman', m: 'man' }[b.cast.gender?.[n]] || 'not sure');
+  const people = b.names.slice(0, 16);
+  const v = await sheet({
+    title: 'Character voices',
+    text: 'Tap a character to hear their voice or give them another one.',
+    items: [
+      ...people.map((x) => ({ label: x.name, sub: `${g(x.name)} · ${x.count} mentions · ${reader.mode() === 'neural' ? `voice ${(b.cast.people?.[x.name] ?? reader.castSid(x.name)) + 1}` : reader.castSystemVoice(x.name).voice?.name || 'iPhone voice'}`, value: 'p:' + x.name })),
+      { label: 'Turn off character voices', danger: true, value: 'off' },
+    ],
+    closeLabel: 'Done',
+  });
+  if (!v || reader.book !== b) return;
+  if (v === 'off') { b.cast.on = false; reader.savePosition(); await reader.refreshExtraVoice(); return notice('One voice for everyone again'); }
+  const name = v.slice(2);
+  const pick = await sheet({
+    title: name,
+    items: [
+      { label: 'Hear their voice', value: 'hear' },
+      { label: 'Try another voice', value: 'next' },
+      { label: 'A woman’s voice', value: 'f', check: b.cast.gender?.[name] === 'f' },
+      { label: 'A man’s voice', value: 'm', check: b.cast.gender?.[name] === 'm' },
+    ],
+  });
+  if (!pick) return castMenu();
+  if (pick === 'hear') await hearCast(name);
+  else if (reader.mode() !== 'neural') {
+    // The iPhone voice: the next of the phone's voices.
+    if (pick === 'f' || pick === 'm') { b.cast.gender = { ...b.cast.gender, [name]: pick }; if (b.cast.sys) delete b.cast.sys[name]; }
+    else {
+      const all = (speechSynthesis?.getVoices() || []).filter((x) => x.lang.startsWith(b.lang || 'en') && x.voiceURI !== reader.systemVoice()?.voiceURI);
+      const cur = reader.castSystemVoice(name).voice;
+      const i = all.findIndex((x) => x.voiceURI === cur?.voiceURI);
+      if (all.length) b.cast.sys = { ...b.cast.sys, [name]: all[(i + 1) % all.length].voiceURI };
+    }
+    reader.savePosition();
+    await hearCast(name);
+  } else {
+    const pools = settingsNow().castPools || { f: [], m: [] };
+    if (pick === 'f' || pick === 'm') b.cast.gender = { ...b.cast.gender, [name]: pick };
+    const gender = b.cast.gender?.[name];
+    const pool = gender && pools[gender]?.length ? pools[gender] : [...pools.f, ...pools.m];
+    const cur = b.cast.people?.[name];
+    const i = pool.indexOf(cur);
+    b.cast.people = { ...b.cast.people, [name]: pool.length ? pool[(i + 1) % pool.length] : cur };
+    b.cast.v = (b.cast.v || 0) + 1;
+    reader.savePosition();
+    await reader.refreshExtraVoice();
+    await hearCast(name);
+  }
+  return castMenu();
+}
+
+async function hearCast(name) {
+  const wasPlaying = reader.playing;
+  if (wasPlaying) reader.pause();
+  const line = `Hello, I'm ${name}.`;
+  if (reader.mode() === 'neural') {
+    busy('Saying it…', null, 3);
+    try {
+      await reader.ensureDialogueVoice();
+      const out = await reader.tts2.speak(line, 1, reader.castSid(name));
+      busy(null);
+      const a = new Audio(wavURL(out.pcm, out.sampleRate));
+      await a.play();
+      await new Promise((r) => { a.onended = r; setTimeout(r, 6000); });
+    } catch (e) { busy(null); toast(`Couldn’t play it. ${e.message || ''}`); }
+  } else if (window.speechSynthesis) {
+    const { voice, pitch } = reader.castSystemVoice(name);
+    const u = new SpeechSynthesisUtterance(line);
+    if (voice) { u.voice = voice; u.lang = voice.lang; }
+    u.pitch = pitch;
+    speechSynthesis.cancel();
+    speechSynthesis.speak(u);
+    await new Promise((r) => { u.onend = r; setTimeout(r, 5000); });
+  }
+}
+
 // ---------------- People and places ----------------
 
 async function namesMenu() {
@@ -1994,9 +2780,9 @@ async function namesMenu() {
   if (!b) return;
   if (!b.names || b.namesPages !== b.pageCount) {
     let stop = false;
-    busy('Finding names…');
+    busy('Finding names…', 0);
     const list = await findNames(b.pageCount, (i) => books.pageText(b, i, false),
-      (f) => busy(`Finding names… ${Math.round(f * 100)}%`), () => stop || reader.book !== b);
+      (f) => busy('Finding names…', f), () => stop || reader.book !== b);
     busy(null);
     if (!list) return;
     b.names = list;
@@ -2043,9 +2829,10 @@ async function nameMenu(x) {
 async function findMention(name, page, sentence) {
   const b = reader.book;
   const re = new RegExp(`(^|[^\\p{L}])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}])`, 'u');
-  busy('Looking…');
+  busy('Looking…', 0);
   try {
     for (let p = page; p < b.pageCount; p++) {
+      if ((p - page) % 5 === 0) busy('Looking…', (p - page) / Math.max(1, b.pageCount - page));
       const text = await books.pageText(b, p, false).catch(() => '');
       if (!text) continue;
       const c = pageContent(text);
@@ -2138,8 +2925,9 @@ function segRow(body, label, options, current, pick) {
 /** Listening options: changes to how the audio is made, and bedtime mode. */
 async function listeningMenu() {
   const body = el('div', { class: 'look' });
-  const AUDIO = ['voiceBoost', 'shortPauses', 'chapterChime', 'skipClutter'];
-  const before = JSON.stringify(AUDIO.map((k) => !!settingsNow()[k]));
+  const AUDIO = ['voiceBoost', 'shortPauses', 'chapterChime', 'skipClutter', 'textbook'];
+  const audioNow = () => JSON.stringify(AUDIO.map((k) => (k === 'textbook' ? settingsNow()[k] || 'auto' : !!settingsNow()[k])));
+  const before = audioNow();
   const onOff = [[true, 'On'], [false, 'Off']];
   const flag = (k) => () => !!settingsNow()[k];
   const setFlag = (k) => (v) => saveSettings({ [k]: v });
@@ -2148,6 +2936,8 @@ async function listeningMenu() {
   segRow(body, 'Shorter pauses · less silence between sentences (about 10% quicker)', onOff, flag('shortPauses'), setFlag('shortPauses'));
   segRow(body, 'Chapter titles · a soft chime and the title at each new chapter', onOff, flag('chapterChime'), setFlag('chapterChime'));
   segRow(body, 'Skip the clutter · leave out citations like [12] or (Smith, 2019), footnote numbers, web links and figure captions', onOff, flag('skipClutter'), setFlag('skipClutter'));
+  segRow(body, 'Textbook mode · equations, tables and code read the way a person says them (“x squared plus 2”). Auto reads maths symbols only',
+    [['auto', 'Auto'], ['on', 'On'], ['off', 'Off']], () => settingsNow().textbook || 'auto', (v) => saveSettings({ textbook: v }));
   segRow(body, 'Bedtime mode · dark screen, a little slower, and the sleep timer starts by itself',
     [['off', 'Off'], ['evening', '9 pm – 6 am'], ['on', 'Always']], () => settingsNow().bedtime || 'off',
     (v) => { saveSettings({ bedtime: v }); applyLook(); reader.useRate(reader.rate); });
@@ -2158,7 +2948,7 @@ async function listeningMenu() {
     text: 'AirPods: taking one out pauses the book, and putting it back carries on (with Automatic Ear Detection on in Bluetooth settings).',
     body, closeLabel: 'Done',
   });
-  if (JSON.stringify(AUDIO.map((k) => !!settingsNow()[k])) !== before && reader.book) {
+  if (audioNow() !== before && reader.book) {
     // Audio already made doesn't have the change: make it again from here on.
     const wasPlaying = reader.playing;
     await reader.clearAudio();
@@ -2283,7 +3073,7 @@ async function hearWord(text) {
   if (wasPlaying) reader.pause();
   try {
     if (reader.mode() === 'neural') {
-      busy('Saying it…');
+      busy('Saying it…', null, 3);
       const wav = await reader.speakSample(text);
       busy(null);
       const a = new Audio(wav);
@@ -2463,7 +3253,7 @@ function renderCar() {
   const want = active ? 'pause' : 'play';
   if ($('#car-play').dataset.state !== want) { $('#car-play').innerHTML = icon(want, 72); $('#car-play').dataset.state = want; }
   $('#car-play').setAttribute('aria-label', active ? 'Pause' : 'Play');
-  $('#car-play').classList.toggle('making', (reader.playing && reader.waiting && !reader.bridging) || !!reader.buildTarget);
+  renderProgress();
   const hasCh = !!b.chapters?.length;
   $('#car-prev-ch').disabled = !hasCh;
   $('#car-next-ch').disabled = !hasCh;
@@ -2480,10 +3270,10 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && !$
 // ---------------- Backup ----------------
 
 async function backupLibrary() {
-  busy('Making the backup…');
+  busy('Making the backup…', 0);
   let made;
   try {
-    made = await makeBackup((f) => busy(`Making the backup… ${Math.round(f * 100)}%`));
+    made = await makeBackup((f) => busy('Making the backup…', f));
   } catch (e) {
     busy(null);
     return toast('Couldn’t make the backup: ' + e.message);
@@ -2591,9 +3381,9 @@ $('#pick-backup').addEventListener('change', async (e) => {
     items: [{ label: 'Restore', value: 'go' }],
   });
   if (v !== 'go') return;
-  busy('Restoring…');
+  busy('Restoring…', 0);
   try {
-    const r = await restore(data, (x) => busy(`Restoring… ${Math.round(x * 100)}%`));
+    const r = await restore(data, (x) => busy('Restoring…', x));
     busy(null);
     await renderLibrary();
     toast(`Restored. ${r.added} ${r.added === 1 ? 'book' : 'books'} added${r.merged ? `, ${r.merged} already here` : ''}.`);
@@ -2651,7 +3441,8 @@ async function voiceMenu(allLanguages = false) {
       { label: 'iPhone voice', sub: 'Starts instantly, nothing to download. Good for reading something quickly; it stops when the screen locks', value: SYSTEM_VOICE, check: reader.voiceId === SYSTEM_VOICE },
       { label: 'While audio is being made', sub: reader.bridgeOn() ? 'The iPhone voice reads until the natural voice is ready ✓' : 'Wait for the natural voice', value: '__bridge' },
       { label: 'Hear the voices first…', sub: 'A short sample of each, before downloading', value: '__preview' },
-      reader.mode() === 'neural' ? { label: 'Dialogue in a second voice…', sub: reader.usesDialogueVoice() ? voiceById(reader.dialogueVoiceId).label : 'Off', value: '__dialogue' } : null,
+      { label: 'A voice for each character…', sub: reader.book?.cast?.on ? 'On' : 'Who’s speaking is worked out from the text', value: '__cast', check: !!reader.book?.cast?.on },
+      reader.mode() === 'neural' && !reader.book?.cast?.on ? { label: 'Dialogue in a second voice…', sub: reader.usesDialogueVoice() ? voiceById(reader.dialogueVoiceId).label : 'Off', value: '__dialogue' } : null,
       ...shown.map((x) => ({
         label: allLanguages && x.lang !== 'en' ? `${x.label} · ${LANGUAGES[x.lang]}` : x.label,
         sub: have.includes(x.id) ? 'On this phone' : `Download about ${x.size} MB`,
@@ -2676,6 +3467,7 @@ async function voiceMenu(allLanguages = false) {
     return;
   }
   if (v === '__dialogue') return dialogueMenu();
+  if (v === '__cast') return castMenu();
   if (v === SYSTEM_VOICE) {
     const voices = (window.speechSynthesis?.getVoices() || []).filter((x) => x.lang.startsWith(lang));
     if (voices.length) {
@@ -2912,6 +3704,65 @@ $('#chapter-label').addEventListener('click', openChapters);
 
 // ---------------- Scanner ----------------
 
+// ---------------- Snap and listen ----------------
+// One photo of any page (a book, a letter, a menu) is straightened, read and spoken straight away:
+// no editing, no naming. The iPhone voice starts at once while the natural voice gets ready.
+
+let snapInto = null; // the snapped book to add the next page to, or null for a new one
+
+function startSnap(into) {
+  snapInto = into || null;
+  // The phone only lets a page start speaking from a tap: open the way for it now.
+  try { if (window.speechSynthesis) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); } } catch {}
+  if (reader.mode() === 'neural') reader.unlockAudio();
+  $('#snap-photo').click();
+}
+$('#snap-btn').addEventListener('click', () => startSnap(null));
+$('#snap-next').addEventListener('click', () => { if (reader.playing) reader.pause(); startSnap(reader.book); });
+
+$('#snap-photo').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  const into = snapInto;
+  snapInto = null;
+  const label = 'Reading the page…';
+  busy(label, 0);
+  try {
+    const src = await fileToCanvas(file);
+    busy(label, 0.04);
+    const corners = detectCorners(src);
+    const flat = cleanUp(straighten(src, corners, 0, 2200));
+    src.width = src.height = 0;
+    const blob = await canvasToBlob(flat, 'image/jpeg', 0.82);
+    busy(label, 0.1);
+    const text = await recognize(flat, flat.width, flat.height, (f) => busy(label, 0.1 + 0.88 * f));
+    flat.width = flat.height = 0;
+    if (!/[\p{L}]{3}/u.test(text)) { busy(null); return toast('No words found in that photo. Hold the phone straight above the page, with good light, and try again.'); }
+    busy('Saving…', 0.99);
+    let b;
+    if (into && (await books.getBook(into.id))) {
+      b = await books.getBook(into.id);
+      const page = await books.addScanPage(b, blob, text);
+      b.page = page; b.sentence = 0;
+      await books.saveBook(b);
+    } else {
+      const time = new Date().toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+      const first = text.replace(/\s+/g, ' ').trim().split(/(?<=[.!?])\s/)[0].slice(0, 48);
+      b = await books.addScan(first.length > 12 ? `${first}…` : `Snap ${time}`, [{ blob, text }]);
+      b.snap = true;
+      b.chapters = [];
+      await books.saveBook(b);
+    }
+    busy(null);
+    await openBook(b.id);
+    reader.play();
+  } catch (err) {
+    busy(null);
+    toast('Couldn’t read that photo. ' + (err.message || ''));
+  }
+});
+
 let scanPages = []; // {file, corners, rotation, w, h, thumb}
 let editing = null;
 
@@ -2932,7 +3783,7 @@ $('#scan-cancel').addEventListener('click', async () => {
 });
 
 async function addPhoto(file, edit) {
-  busy('Finding the page…');
+  busy('Finding the page…', null, 2);
   try {
     const canvas = await fileToCanvas(file);
     const page = { file, corners: detectCorners(canvas), rotation: 0, w: canvas.width, h: canvas.height, thumb: null };
@@ -2993,7 +3844,7 @@ let editCanvas = null, editScale = 1, editOffset = { x: 0, y: 0 }, editCorners =
 async function openEditor(page) {
   editing = page;
   show('editor');
-  busy('Loading…');
+  busy('Loading…', null, 1);
   editCanvas = await fileToCanvas(page.file);
   busy(null);
   editCorners = page.corners.map((c) => ({ ...c }));
@@ -3103,17 +3954,18 @@ $('#scan-done').addEventListener('click', async () => {
   const out = [];
   try {
     for (let i = 0; i < scanPages.length; i++) {
-      busy(`Reading page ${i + 1} of ${scanPages.length}…`);
+      const step = (f) => busy(`Reading page ${i + 1} of ${scanPages.length}…`, (i + 0.1 + 0.9 * f) / scanPages.length);
+      step(0);
       const p = scanPages[i];
       const src = await fileToCanvas(p.file);
       const flat = cleanUp(straighten(src, p.corners, p.rotation, 2200));
       src.width = src.height = 0;
       const blob = await canvasToBlob(flat, 'image/jpeg', 0.82);
-      const text = await recognize(flat, flat.width, flat.height);
+      const text = await recognize(flat, flat.width, flat.height, step);
       flat.width = flat.height = 0;
       out.push({ blob, text });
     }
-    busy('Saving…');
+    busy('Saving…', null, 2);
     const b = await books.addScan(title.trim() || `Scan ${today}`, out);
     for (const p of scanPages) URL.revokeObjectURL(p.thumb);
     scanPages = [];

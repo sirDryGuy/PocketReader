@@ -1,5 +1,6 @@
 // Page text: reading order for OCR / PDF lines, paragraph assembly and sentence splitting.
 // Lines use normalized coordinates (0..1, origin top-left): {text, minX, maxX, top, bottom}.
+import { readTextbook } from './textbook.js';
 
 const isLetter = (c) => /\p{L}/u.test(c);
 const isUpper = (c) => !!c && isLetter(c) && c === c.toUpperCase() && c !== c.toLowerCase();
@@ -217,9 +218,9 @@ export function sentenceText(content, i) {
   return s ? content.text.slice(s.start, s.end) : '';
 }
 
-/** Text tidied for speech: no line breaks, ligatures expanded. */
+/** Text tidied for speech: no line breaks, ligatures expanded, maths and tables read as words. */
 export function speakable(s) {
-  return fixPronunciation(s)
+  return fixPronunciation(readTextbook(s, textbookMode()))
     .replace(/\s+/g, ' ')
     .replace(/ﬁ/g, 'fi').replace(/ﬂ/g, 'fl').replace(/ﬀ/g, 'ff').replace(/ﬃ/g, 'ffi').replace(/ﬄ/g, 'ffl')
     .replace(/[“”]/g, '"').replace(/[‘’]/g, "'")
@@ -229,6 +230,10 @@ export function speakable(s) {
 // ---------- Pronunciation fixes ----------
 // The listener's list of words to say differently ("Hermione" → "Her-my-oh-nee"). Only what's spoken
 // changes; the page shows the book's own words.
+
+function textbookMode() {
+  try { return JSON.parse(localStorage.getItem('pr-settings') || '{}').textbook || 'auto'; } catch { return 'auto'; }
+}
 
 let fixCache = { json: null, re: null, map: null };
 export function pronunciationFixes() {

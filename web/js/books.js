@@ -51,6 +51,16 @@ export async function addScan(title, pages) {
   return book;
 }
 
+/** Adds one more photographed page to the end of a scanned book ("Snap the next page"). */
+export async function addScanPage(book, blob, text) {
+  const i = book.pageCount;
+  await db.put('images', blob, `${book.id}:${i}`);
+  await db.put('texts', text, `${book.id}:${i}`);
+  book.pageCount = i + 1;
+  await db.put('books', book);
+  return i;
+}
+
 export async function addText(title, pageTexts) {
   const id = db.newId();
   for (let i = 0; i < pageTexts.length; i++) await db.put('texts', pageTexts[i], `${id}:${i}`);
@@ -110,9 +120,9 @@ export function pageText(book, index, onOCR) {
     const doc = await getDoc(book);
     let text = await pageTextLayer(doc, index);
     if (letterCount(text) < 40) {
-      onOCR?.();
+      onOCR?.(0);
       const canvas = await renderPage(doc, index, 2000);
-      const ocr = await recognize(canvas, canvas.width, canvas.height);
+      const ocr = await recognize(canvas, canvas.width, canvas.height, onOCR);
       if (ocr.length >= text.length) text = ocr;
       canvas.width = canvas.height = 0;
     }
@@ -200,9 +210,9 @@ export async function deleteBook(id) {
 export async function ensureWelcome() {
   const flag = localStorageGet('pr-welcomed');
   if (flag) return;
+  // The flag is set only once the book is saved, so leaving the app mid-way doesn't lose it.
+  if (!(await db.all('books')).length) await addWelcome();
   localStorageSet('pr-welcomed', '1');
-  if ((await db.all('books')).length) return;
-  await addWelcome();
 }
 
 export const addWelcome = () => addText('Welcome to Pocket Reader', WELCOME.map(cleanPlain));

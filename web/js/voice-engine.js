@@ -41,12 +41,12 @@ export class TTSWorker {
       this.w.postMessage({ type: 'load', voice });
     });
   }
-  /** Speaks `text` at `speed` (1 = normal). Resolves {pcm: Float32Array, sampleRate}. */
-  speak(text, speed = 1) {
+  /** Speaks `text` at `speed` (1 = normal), as `speaker` in a voice with many. Resolves {pcm: Float32Array, sampleRate}. */
+  speak(text, speed = 1, speaker = 0) {
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      this.w.postMessage({ type: 'speak', id, text, speed });
+      this.w.postMessage({ type: 'speak', id, text, speed, speaker });
     });
   }
   /** Stops the worker. Anything still waiting for it fails with an AbortError instead of waiting forever. */

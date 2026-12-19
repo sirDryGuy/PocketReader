@@ -40,6 +40,12 @@ export const BUILT_IN_VOICES = [
   v('nl_BE-nathalie-medium', 'Nathalie (Belgium, female)', 63),
 ];
 
+/**
+ * One voice with 904 speakers in it (LibriTTS-R), for giving each character their own voice. It's
+ * one download and one engine, however many characters there are.
+ */
+export const CAST_VOICE = { ...v('en_US-libritts_r-medium', 'Character voices (US, many speakers)', 79), speakers: 904 };
+
 /** Voices in a language ('en', 'fr', …). */
 export const voicesIn = (lang) => BUILT_IN_VOICES.filter((x) => x.lang === (lang || 'en'));
 export const sameLanguage = (a, b) => (a?.lang || 'en') === (b?.lang || 'en');
@@ -48,7 +54,7 @@ export const DEFAULT_VOICE = 'en_US-lessac-medium';
 export const SYSTEM_VOICE = 'system';
 
 export function voiceById(id) {
-  return BUILT_IN_VOICES.find((x) => x.id === id) || null;
+  return BUILT_IN_VOICES.find((x) => x.id === id) || (id === CAST_VOICE.id ? CAST_VOICE : null);
 }
 
 /** Voices already downloaded (in the voice cache). */
@@ -56,7 +62,7 @@ export async function downloadedVoiceIds() {
   try {
     const cache = await caches.open('pocketreader-voices-v1');
     const keys = (await cache.keys()).map((r) => r.url);
-    return BUILT_IN_VOICES.filter((x) => keys.includes(x.modelUrl)).map((x) => x.id);
+    return [...BUILT_IN_VOICES, CAST_VOICE].filter((x) => keys.includes(x.modelUrl)).map((x) => x.id);
   } catch {
     return [];
   }

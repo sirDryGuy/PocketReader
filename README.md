@@ -102,6 +102,18 @@ A new version reaches the app once it's merged into `main` and the publish run h
   - **Other languages:** there are also voices in Spanish, French, German, Italian, Portuguese and Dutch. When you open a book, the app works out its language from its words; if it isn't English, it offers that language's voices (and after that, books in that language start with the voice you picked). **Voices in other languages…** in the voice list shows them all.
   - **Dialogue in a second voice:** **⋯ › Voice… › Dialogue in a second voice…** reads what characters say (anything in quotation marks) in another voice, and the rest in the narrator's. It uses a little more memory, and audio already made for the book is made again.
 
+- **Loading bars with the time left:** everything that has to load or download (a voice, page recognition, a book from the store, an article, character voices, translations) shows a bar that fills up and says about how long is left. The play button gets a ring that fills as the first audio is made, and the status line under the text says "Making audio · about 8 s left". Where the app can't measure progress, the bar is an estimate from how long that step usually takes, and it says so when something is taking longer than usual.
+- **Snap and listen:** the big **Snap and listen** button in the library takes a photo of a page (a book, a letter, a menu) and starts reading it as soon as the words are recognized. **Next page** under the text snaps the following page into the same book.
+- **Learn a language:** **⋯ › Learn a language…** reads each sentence and then its translation (or the translation first), and shows the translation under each sentence. Pick the language, and whether the translation is read out or only shown. Translations come from MyMemory, a free service (5,000 characters a day, about three pages, or 50,000 with an email address), or from the phone itself where the browser can translate on the device. Pages already translated are kept, so listening again costs nothing. With the natural voice, the translation is read by a natural voice in that language.
+- **A voice for each character:** **⋯ › Voice… › A voice for each character…** works out who says each line ("…," said Elizabeth) and gives every main character their own voice, women's voices for women and men's for men where the book makes it clear (from he and she around their name). With a natural voice it uses one voice model with hundreds of speakers (about 80 MB, downloads once); with the iPhone voice it picks different Apple voices. Hear each character, try another voice for one, or turn it off.
+- **Daily highlight review:** a card in the library brings back a few of your highlights each day (5 at most), spaced further apart each time you remember one: after 1 day, then 3, 7, 16, 35, 90 and 180. Hear it read, mark that you remember it, see it again tomorrow, or open it in the book.
+- **The story so far:** opening a book you haven't listened to for more than 3 days offers a short recap: the last few paragraphs you heard, to hear again or have read out, before carrying on. Turn it off from the recap itself.
+- **Feeds:** **⋯ › Feeds…** in the library (or **Article or text › Follow a blog or news site…**) follows a blog, newsletter or news site by its web address. New posts are turned into books and put in **Up next**, so they play after what you're listening to. It checks every hour while the app is open, or tap **Check now**. When a site's feed only has a summary, the whole article is fetched. Sites whose feed can't be read straight from the phone go through rss2json, a free relay.
+- **Read-along for kids:** **⋯ › Read-along for kids** shows big words, highlights each word as it's read, says any word you tap, and starts a sleep timer (20 minutes, or what you choose) when you press play.
+- **Finish times:** tap the time left above the timeline to switch between the time left, the clock time the book ends ("Ends 10:42 pm"), when the chapter ends, and the day you'll finish at your usual pace. The sleep timer can also stop **at a time** (say 11 pm).
+- **Textbook mode:** equations, symbols, tables and code are read as words, the way a person would say them: x² as "x squared", ≤ as "is less than or equal to", ½ as "one half", and table rows with their column names. **Auto** (the default) only reads clear maths symbols like ², √ and ≤; **On** also reads powers written with ^, letter fractions, tables and code. Set it in **⋯ › Listening options…**.
+- **Hand off to another device:** **⋯ › Hand off to another device…** shows a QR code (or a link to share) with the book, your place, speed, bookmarks, highlights and notes. Scan it with the other phone's camera, or with **⋯ › Scan a hand-off code…** in the library, and it carries on from the same sentence. Free books and articles download themselves on the other phone; for your own files, add the same book there and the hand-off is applied when you do.
+
 ### Good to know
 
 - Books, scans and audio are stored only on your phone, in the browser's storage. The Home Screen app and a Safari tab each have **separate** storage.
@@ -118,6 +130,12 @@ They open the app in a real browser sized like an iPhone, with no internet beyon
 - a text book and a PDF open and are split into sentences;
 - the iPhone voice reads sentence after sentence (a stand-in voice, since the test browser has none), pauses, highlights the right sentence, and the place is kept after reopening;
 - after one visit it opens with no internet;
+- waiting shows a bar that fills and the time left;
+- Learn a language shows each translation and reads each sentence, then its translation;
+- a followed blog's newest posts arrive in Up next;
+- a hand-off link carries the place, speed and notes to another phone;
+- the time left switches to the clock time the book ends and the day it'll be finished;
+- lines of dialogue go to the character who says them, high and low voices are told apart, textbook mode reads equations and tables as words, and highlight reviews are spaced further apart each time;
 - every app file is in the offline list, every module it imports exists, and the version has its notes.
 
 To run them on a computer: `cd tests && npm ci && npx playwright install chromium && npm test`.
@@ -140,7 +158,12 @@ To run them on a computer: `cd tests && npm ci && npx playwright install chromiu
 | `web/js/matter.js` | Front and back matter (cover, contents, notes, index) found from chapter titles |
 | `web/js/audiobook.js` | Audiobook files: chapters, title, author and cover written into an M4B (chapter track and Nero chapters) or an MP3 (ID3 chapters) |
 | `web/js/quote.js` | Quote cards: a sentence set as a picture in the reading theme |
-| `web/js/characters.js` | People and places: names that come up often, found from capitalised words |
+| `web/js/characters.js` | People and places: names that come up often, found from capitalised words; who says each line of dialogue, characters' genders from the words around their name, and voice pitch for sorting speakers |
+| `web/js/translate.js` | Translations for Learn a language: MyMemory (with a daily allowance) or the browser's own on-device translator, kept per page |
+| `web/js/textbook.js` | Textbook mode: equations, symbols, tables and code turned into words to read |
+| `web/js/review.js` | Daily highlight review: which highlights are due and when each comes back |
+| `web/js/feeds.js` | Feeds: reading RSS, Atom and JSON feeds, finding a site's feed, and which posts are new |
+| `web/js/handoff.js` | Hand-off: the place, speed and notes packed into a short link and QR code, and applied on the other device |
 | `web/js/icons.js` | The app's line icons |
 | `web/js/version.js` | The version number shown in the library's corner and a line on what's new; the app reads it from the website to offer updates (bump it with each release) |
 | `web/js/update.js` | Updating from inside the app: checks the website's version, downloads every app file fresh, then restarts |
@@ -156,7 +179,7 @@ To run them on a computer: `cd tests && npm ci && npx playwright install chromiu
 | `web/js/books.js`, `web/js/db.js` | Library and on-phone storage (IndexedDB) |
 | `web/js/app.js`, `web/index.html`, `web/css/app.css` | Screens |
 | `web/sw.js` | Offline support (app files are checked with the website each time, so updates aren't hidden by old cached copies) |
-| `web/vendor/` | Copies of pdf.js, Tesseract, ONNX Runtime Web, the Piper phonemizer, an MP3 encoder (lamejs), an MP4 muxer, a zip library (fflate) and the OpenDyslexic font (SIL Open Font License, in `vendor/fonts/`), so the app doesn't depend on other websites (voices still download from Hugging Face) |
+| `web/vendor/` | Copies of pdf.js, Tesseract, ONNX Runtime Web, the Piper phonemizer, an MP3 encoder (lamejs), an MP4 muxer, a zip library (fflate), QR code making and reading (qrcode-generator, MIT, and jsQR, Apache 2.0, in `vendor/qr/`) and the OpenDyslexic font (SIL Open Font License, in `vendor/fonts/`), so the app doesn't depend on other websites (voices still download from Hugging Face) |
 
 ---
 

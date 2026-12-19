@@ -12,7 +12,9 @@ import { pageText } from './books.js';
 import { pageContent, sentenceText, speakable, dialogueParts, withoutClutter } from './text.js';
 import { trimSilence, boostVoice, chime } from './audio-tweaks.js';
 import { trainSettings, trainProgress, saveTrainProgress, trainingSpeed, trainedTimeFor, dayStart } from './training.js';
-import { voiceById, voicesIn, SYSTEM_VOICE, DEFAULT_VOICE } from './voices.js';
+import { voiceById, voicesIn, SYSTEM_VOICE, DEFAULT_VOICE, CAST_VOICE } from './voices.js';
+import { attributeSpeakers } from './characters.js';
+import { translatePage } from './translate.js';
 import { chapterAt, pageAllowed } from './chapters.js';
 import { findMatter } from './matter.js';
 import { TTSWorker, Mp3Stream, MP3_DELAY, silentWavURL, wavURL, settings, saveSettings } from './voice-engine.js';
@@ -163,7 +165,9 @@ export class Reader extends EventTarget {
     if (voice !== this.voiceId) this.useVoice(voice);
     const rate = book.rate || s.rate || 1;
     if (rate !== this.rate) this.useRate(rate);
-    const d = book.dialogueVoice && voiceById(book.dialogueVoice) ? book.dialogueVoice : null;
+    this.castMaps = new Map();
+    this.trPages = new Map();
+    const d = this.bilingualVoice(book) || (this.castOn(book) ? CAST_VOICE.id : book.dialogueVoice && voiceById(book.dialogueVoice) ? book.dialogueVoice : null);
     if (d !== this.dialogueVoiceId) this.useDialogueVoice(d);
     book.opened = Date.now();
     db.put('books', book);
@@ -210,7 +214,14 @@ export class Reader extends EventTarget {
   async content(page) {
     if (this.contents.has(page)) return this.contents.get(page);
     const book = this.book;
-    const text = await pageText(book, page, () => { if (page === this.page) this.setStatus('Reading the page image…'); });
+    const t0 = performance.now();
+    const text = await pageText(book, page, (f = 0) => {
+      if (page !== this.page) return;
+      this.ocrProgress = this.loadProgress(f, t0);
+      this.setStatus('Reading the page image…');
+      this.emit('progress');
+    });
+    if (page === this.page) this.ocrProgress = null;
     if (book !== this.book) return pageContent('');
     const c = pageContent(text);
     this.contents.set(page, c);
@@ -536,12 +547,124 @@ export class Reader extends EventTarget {
     this.dropSegments();
   }
 
+  // ---------- Learning a language: each sentence, then its translation ----------
+
+  /** The translation is spoken (not only shown under each sentence). */
+  bilingualSpeaks(book = this.book) {
+    return !!book?.bilingual?.on && book.bilingual.speak !== false;
+  }
+
+  /** After character voices or the language-learning settings change: the second voice to use, made again from here. */
+  async refreshExtraVoice() {
+    const b = this.book;
+    if (!b) return;
+    this.castMaps = new Map();
+    this.trPages = new Map();
+    this.trWarned = false;
+    const d = this.bilingualVoice(b) || (this.castOn(b) ? CAST_VOICE.id : b.dialogueVoice && voiceById(b.dialogueVoice) ? b.dialogueVoice : null);
+    const wasPlaying = this.playing;
+    if (wasPlaying) this.pause();
+    if (d !== this.dialogueVoiceId) this.useDialogueVoice(d);
+    // The audio is kept under keys that include these settings, so other audio isn't lost; the
+    // pieces in memory are made again with the new settings.
+    this.stop();
+    this.dropSegments();
+    this.refreshReady().catch(() => {});
+    this.emit();
+    if (wasPlaying) this.play();
+  }
+
+  /** The natural voice for the translation's language, when the book's natural voice is used. */
+  bilingualVoice(book = this.book) {
+    if (!this.bilingualSpeaks(book)) return null;
+    const to = book.bilingual.to;
+    const v = settings().voices?.[to];
+    return (v && voiceById(v) ? v : voicesIn(to)[0]?.id) || null;
+  }
+
+  /** The translations of a page's sentences ([string|null]), made once and kept. */
+  translationsFor(page) {
+    const b = this.book;
+    if (!b?.bilingual?.on) return Promise.resolve(null);
+    const key = `${page}:${b.bilingual.to}`;
+    if (!this.trPages.has(key)) {
+      const p = (async () => {
+        const c = await this.content(page);
+        return translatePage(b.id, page, c.sentences.map((_, i) => sentenceText(c, i).replace(/\s+/g, ' ')), b.lang || 'en', b.bilingual.to);
+      })();
+      p.catch((err) => {
+        this.trPages.delete(key);
+        if (this.book === b && !this.trWarned) { this.trWarned = true; this.setStatus(`No translation: ${err.message}`); }
+      });
+      this.trPages.set(key, p);
+    }
+    return this.trPages.get(key);
+  }
+
+  // ---------- A voice for each character ----------
+
+  /** Character voices are on for this book (English books; the people have been found). */
+  castOn(book = this.book) {
+    return !!book?.cast?.on && (book.lang || 'en') === 'en' && !!book.names?.length && !this.bilingualSpeaks(book);
+  }
+
+  /** Who speaks each quote on a page: Map(sentence → name or ''). Worked out once per page. */
+  async speakersFor(page) {
+    return this.castOn() ? this.speakersOnly(page) : null;
+  }
+
+  /** The speaker (in the character voice) for a character: chosen when character voices were set up, or picked for them now. */
+  castSid(name) {
+    const cast = this.book.cast;
+    if (name && cast.people?.[name] != null) return cast.people[name];
+    const pools = settings().castPools || {};
+    const g = name ? cast.gender?.[name] : null;
+    let list = (g && pools[g]?.length ? pools[g] : null) || [...(pools.f || []), ...(pools.m || [])];
+    if (!list.length) list = DEFAULT_CAST;
+    if (!name) return cast.other ?? list[0];
+    let h = 0;
+    for (const ch of name) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+    return list[h % list.length];
+  }
+
+  /** The iPhone voice for a character: another of the phone's voices, a little higher or lower. */
+  castSystemVoice(name) {
+    const lang = this.book?.lang || 'en';
+    const narrator = this.systemVoice();
+    const all = (window.speechSynthesis?.getVoices() || []).filter((v) => v.lang.startsWith(lang) && v.voiceURI !== narrator?.voiceURI);
+    if (!all.length) return { voice: narrator, pitch: 1 };
+    // The main characters, most mentioned first, each get a voice nobody before them has (while
+    // there are enough), one that suits a man or a woman when that's known.
+    const key = `${this.book.id}|${all.map((v) => v.voiceURI).join(',')}|${JSON.stringify(this.book.cast?.gender || {})}`;
+    if (this.castSys?.key !== key) {
+      const map = new Map(), used = new Map();
+      for (const { name: n } of (this.book.names || []).slice(0, 16)) {
+        const g = this.book.cast?.gender?.[n];
+        const fit = g ? all.filter((v) => (g === 'f' ? APPLE_FEMALE : APPLE_MALE).test(v.name)) : [];
+        const list = fit.length ? fit : all;
+        const v = list.find((x) => !used.has(x.voiceURI)) || [...list].sort((a, b) => (used.get(a.voiceURI) || 0) - (used.get(b.voiceURI) || 0))[0];
+        const times = used.get(v.voiceURI) || 0;
+        used.set(v.voiceURI, times + 1);
+        // A voice used twice: the second one a little higher or lower.
+        map.set(n, { voice: v, pitch: [1, 1.12, 0.9, 1.2, 0.85][times % 5] });
+      }
+      this.castSys = { key, map };
+    }
+    const chosen = name && this.book.cast?.sys?.[name];
+    if (chosen) { const v = all.find((x) => x.voiceURI === chosen); if (v) return { voice: v, pitch: 1 }; }
+    if (name && this.castSys.map.has(name)) return this.castSys.map.get(name);
+    let h = 7;
+    for (const ch of name || '?') h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+    return { voice: all[h % all.length], pitch: [1, 0.92, 1.08][h % 3] };
+  }
+
   /** Dialogue gets its own voice only with natural voices, and only a different one. */
   usesDialogueVoice() {
     return this.mode() === 'neural' && !!this.dialogueVoiceId && this.dialogueVoiceId !== this.voiceId;
   }
 
   setSleep(minutes) {
+    this.sleepAtClock = null;
     this.sleepAtPageEnd = minutes === 'page';
     this.sleepAtChapterEnd = minutes === 'chapter';
     this.sleepEnd = typeof minutes === 'number' ? Date.now() + minutes * 60000 : null;
@@ -554,6 +677,7 @@ export class Reader extends EventTarget {
 
   /** Adds minutes to the sleep timer (e.g. after a shake). Starts reading again if it just stopped. */
   extendSleep(minutes) {
+    this.sleepAtClock = null;
     const base = this.sleepEnd && this.sleepEnd > Date.now() ? this.sleepEnd : Date.now();
     this.sleepEnd = base + minutes * 60000;
     this.sleepFinishing = false;
@@ -882,7 +1006,8 @@ export class Reader extends EventTarget {
 
   /** Where a piece of a page's audio is stored. A page made in one go is stored under the page's own key. */
   audioKey(page, from = 0) {
-    const voices = this.usesDialogueVoice() ? `${this.voiceId}+${this.dialogueVoiceId}` : this.voiceId;
+    let voices = this.usesDialogueVoice() ? `${this.voiceId}+${this.dialogueVoiceId}${this.castOn() ? `~${this.book.cast.v || 0}` : ''}` : this.voiceId;
+    if (this.bilingualSpeaks()) voices += `~tr-${this.book.bilingual.to}-${this.book.bilingual.order || 'after'}`;
     const base = `${voices}:${this.book.id}:${page}`;
     return from ? `${base}:${from}` : base;
   }
@@ -953,13 +1078,16 @@ export class Reader extends EventTarget {
     const voice = voiceById(this.voiceId) || voiceById(DEFAULT_VOICE);
     const tts = new TTSWorker();
     this.tts = tts;
+    const t0 = performance.now();
     tts.onProgress = (loaded, total) => {
       if (this.tts !== tts) return;
       const pct = total ? Math.round((loaded / total) * 100) : 0;
-      this.setStatus(total ? `Downloading voice… ${pct}%` : `Downloading voice… ${(loaded / 1e6).toFixed(0)} MB`);
+      this.loading = total ? this.loadProgress(loaded / total, t0) : null;
+      this.setStatus(total && loaded >= total ? 'Setting up the voice…' : total ? `Downloading voice… ${pct}%` : `Downloading voice… ${(loaded / 1e6).toFixed(0)} MB`);
     };
     this.setStatus('Loading voice…');
-    const ready = tts.load(voice).then(() => { if (this.tts === tts) this.setStatus(''); });
+    const ready = tts.load(voice).then(() => { if (this.tts === tts) { this.loading = null; this.setStatus(''); } });
+    ready.catch(() => { if (this.tts === tts) this.loading = null; });
     this.voiceReady = ready;
     ready.catch(() => {
       // Only forget this worker; a newer one (after a voice change) must be left alone.
@@ -975,12 +1103,16 @@ export class Reader extends EventTarget {
     const voice = voiceById(this.dialogueVoiceId);
     const tts = new TTSWorker();
     this.tts2 = tts;
+    const t0 = performance.now();
     tts.onProgress = (loaded, total) => {
       if (this.tts2 !== tts) return;
       const pct = total ? Math.round((loaded / total) * 100) : 0;
-      this.setStatus(`Downloading the dialogue voice… ${pct}%`);
+      this.loading = total ? this.loadProgress(loaded / total, t0) : null;
+      const what = voice.id === CAST_VOICE.id ? 'the character voices' : this.bilingualSpeaks() ? `the ${voice.label.split(' (')[0]} voice for the translation` : 'the dialogue voice';
+      this.setStatus(total && loaded >= total ? `Setting up ${what}…` : `Downloading ${what}… ${pct}%`);
     };
-    const ready = tts.load(voice).then(() => { if (this.tts2 === tts && /dialogue voice/.test(this.status)) this.setStatus(''); });
+    const ready = tts.load(voice).then(() => { if (this.tts2 === tts) this.loading = null; if (this.tts2 === tts && /dialogue voice|character voices|for the translation/.test(this.status)) this.setStatus(''); });
+    ready.catch(() => { if (this.tts2 === tts) this.loading = null; });
     this.voice2Ready = ready;
     ready.catch(() => {
       if (this.voice2Ready === ready) this.voice2Ready = null;
@@ -1133,6 +1265,9 @@ export class Reader extends EventTarget {
     if (!tts) return;
     const tts2 = this.usesDialogueVoice() ? this.tts2 : null;
     if (this.usesDialogueVoice() && !tts2) return;
+    const who = await this.speakersFor(page); // with character voices: who says each quote
+    const bil = this.bilingualSpeaks() && tts2 ? this.book.bilingual : null;
+    const trs = bil ? await this.translationsFor(page).catch(() => null) : null;
     const stale = () => book !== this.book || tts !== this.tts || (tts2 && tts2 !== this.tts2);
     const len = (i) => c.sentences[i].end - c.sentences[i].start;
     let to = n - 1;
@@ -1154,9 +1289,17 @@ export class Reader extends EventTarget {
     const chapter = opt.chapterChime && from === 0 ? (book.chapters || []).find((ch) => ch.page === page && !(ch.page === 0 && ch.title === 'Beginning')) : null;
     let captionRest = false; // "Figure 3." was its own sentence: its caption text follows
     let mp3 = null;
-    const abandon = () => { mp3?.cancel(); };
+    // How far along this piece is, for the progress ring on the play button.
+    let jobChars = 0;
+    for (let i = from; i <= to; i++) jobChars += len(i);
+    const job = { page, from, to, chars: jobChars, done: 0, cur: 0, tCur: performance.now() };
+    this.job = job;
+    const abandon = () => { mp3?.cancel(); if (this.job === job) this.job = null; };
     try {
       for (let i = from; i <= to; i++) {
+        if (i > from) job.done += len(i - 1);
+        job.cur = len(i);
+        job.tCur = performance.now();
         if (stale()) return abandon();
         if (gen !== this.gen && (page < this.page || page > this.page + 3)) return abandon(); // listener moved away
         // The listener is waiting for different audio: drop this job so theirs starts sooner.
@@ -1165,7 +1308,12 @@ export class Reader extends EventTarget {
           : !(page === this.page && from <= this.sentence && this.sentence <= to))) return abandon();
         starts.push(i === from ? 0 : total / (rate || 22050) + MP3_DELAY);
         // The sentence, or its narration and dialogue parts in two voices, one after the other.
-        const parts = tts2 ? dialogueParts(c, i) : [{ text: sentenceText(c, i), quote: false }];
+        const parts = tts2 && !bil ? dialogueParts(c, i) : [{ text: sentenceText(c, i), quote: false }];
+        // Learning a language: the translation in a voice of that language, after (or before) the sentence.
+        if (bil && trs?.[i]) {
+          const tr = { text: trs[i], quote: true, translation: true };
+          if (bil.order === 'before') parts.unshift(tr); else parts.push(tr);
+        }
         const pcms = [];
         // A new chapter: a chime, then its title (unless the page starts with it anyway).
         let title = null;
@@ -1188,7 +1336,7 @@ export class Reader extends EventTarget {
           chars += text.length;
           if (!/[\p{L}\p{N}]/u.test(text)) continue;
           const t0 = performance.now();
-          const out = await (part.quote && tts2 ? tts2 : tts).speak(text);
+          const out = part.quote && tts2 ? await tts2.speak(part.translation ? part.text : text, 1, who ? this.castSid(who.get(i)) : 0) : await tts.speak(text);
           busy += (performance.now() - t0) / 1000;
           if (!rate) rate = out.sampleRate;
           let p = out.sampleRate === rate ? out.pcm : resample(out.pcm, out.sampleRate, rate);
@@ -1196,7 +1344,9 @@ export class Reader extends EventTarget {
           if (opt.voiceBoost) p = boostVoice(p, rate);
           made += p.length / rate;
           if (part.chime) pcms.push('chime');
+          if (part.translation && pcms.length) pcms.push(new Float32Array(Math.round(rate * 0.45))); // a pause between the two languages
           pcms.push(p);
+          if (part.translation && bil.order === 'before') pcms.push(new Float32Array(Math.round(rate * 0.45)));
           if (part.chime) pcms.push(new Float32Array(Math.round(rate * 0.6))); // a pause after the title
         }
         if (!rate) rate = 22050;
@@ -1213,6 +1363,7 @@ export class Reader extends EventTarget {
       abandon();
       throw err;
     }
+    if (this.job === job) this.job = null;
     const duration = total / rate + MP3_DELAY;
     if (duration > 3 && chars > 40) {
       this.charsPerSecond = this.charsPerSecond * 0.8 + (chars / (total / rate)) * 0.2;
@@ -1277,6 +1428,40 @@ export class Reader extends EventTarget {
 
   /** Measured (or guessed) seconds of audio this phone makes per second. */
   speedOfMaking() { return this.renderSpeed || 2.5; }
+
+  /** {f, left}: a fraction done and the seconds left, from how fast it has gone since `t0`. */
+  loadProgress(f, t0) {
+    const secs = (performance.now() - t0) / 1000;
+    return { f, left: f > 0.02 && secs > 0.5 ? (secs * (1 - f)) / f : null };
+  }
+
+  /**
+   * How far along the audio being waited for is: {f, left (seconds), what}, or null when nothing is
+   * being waited for. Used for the ring on the play button and the bar under the status line.
+   */
+  waitProgress() {
+    if (this.loading && (this.playing || this.prepareTarget || this.buildTarget)) {
+      // Downloading is the first 85%; then the voice is set up, which takes a couple of seconds.
+      const l = this.loading;
+      if (l.f < 1) return { f: 0.85 * l.f, left: l.left == null ? null : l.left + 2, what: 'voice' };
+      l.doneAt ||= performance.now();
+      const secs = (performance.now() - l.doneAt) / 1000;
+      return { f: 0.85 + 0.14 * (1 - Math.exp(-secs / 1.5)), left: Math.max(1, 2.5 - secs), what: 'voice' };
+    }
+    if (this.ocrProgress && this.playing) return { ...this.ocrProgress, what: 'page' };
+    const made = this.readyAudio || 0, speed = this.speedOfMaking();
+    if (this.buildTarget) return { f: Math.min(1, made / this.buildTarget), left: Math.max(0, this.buildTarget - made) / speed, what: 'build' };
+    if (this.playing && this.waiting && !this.bridging) {
+      const j = this.job;
+      if (!j || !j.chars) return { f: 0, left: null, what: 'audio' };
+      const perSec = speed * this.charsPerSecond; // characters of text made into audio per second
+      const inCur = Math.min(0.9, (((performance.now() - j.tCur) / 1000) * perSec) / Math.max(1, j.cur)) * j.cur;
+      const done = j.done + inCur;
+      return { f: Math.min(0.99, done / j.chars), left: Math.max(0.5, (j.chars - done) / perSec), what: 'audio' };
+    }
+    if (this.prepareTarget && !this.playing) return { f: Math.min(1, made / this.prepareTarget), left: Math.max(0, this.prepareTarget - made) / speed, what: 'prepare' };
+    return null;
+  }
 
   /** Rough characters per page in this book, from the pages read so far. */
   avgPageChars() {
@@ -1553,16 +1738,29 @@ export class Reader extends EventTarget {
       this.page = next.page; this.sentence = 0; this.emit('page'); this.emit(); this.updateMetadata();
       return this.speakSystem(gen);
     }
-    const u = new SpeechSynthesisUtterance(speakable(sentenceText(c, this.sentence)));
+    const page = this.page, sentence = this.sentence;
+    const parts = await this.systemParts(c, page, sentence);
+    if (gen !== this.gen || !this.playing) return;
     const v = this.systemVoice();
-    if (v) { u.voice = v; u.lang = v.lang; }
-    u.rate = Math.min(2, this.playRate());
-    const spoken = u.text, page = this.page, sentence = this.sentence;
+    const total = parts.reduce((n, x) => n + (x.translation ? 0 : x.text.length), 0) || 1;
+    let offset = 0;
+    const us = parts.map((part) => {
+      const u = new SpeechSynthesisUtterance(part.text);
+      const voice = part.voice || v;
+      if (voice) { u.voice = voice; u.lang = voice.lang; } else if (part.lang) u.lang = part.lang;
+      if (part.pitch) u.pitch = part.pitch;
+      u.rate = Math.min(2, this.playRate() * (part.translation ? 0.92 : 1));
+      const at = offset;
+      if (!part.translation) offset += part.text.length;
+      u.onboundary = (e) => {
+        if (e.name !== 'word' || gen !== this.gen || part.translation) return;
+        this.systemWord = { page, sentence, fraction: (at + e.charIndex) / total };
+      };
+      u.onerror = (e) => { if (gen === this.gen && e.error !== 'interrupted' && e.error !== 'canceled') this.pause(); };
+      return u;
+    });
     this.systemWord = null;
-    u.onboundary = (e) => {
-      if (e.name !== 'word' || gen !== this.gen) return;
-      this.systemWord = { page, sentence, fraction: spoken.length ? e.charIndex / spoken.length : 0 };
-    };
+    const u = us[us.length - 1];
     u.onend = () => {
       if (gen !== this.gen || !this.playing) return;
       if (this.loop && this.page === this.loop.page && this.sentence >= this.loop.to) { this.loopAgain(); return; }
@@ -1572,9 +1770,55 @@ export class Reader extends EventTarget {
       this.savePosition(); // every sentence, so nothing is lost if the phone closes the app
       this.speakSystem(gen);
     };
-    u.onerror = (e) => { if (gen === this.gen && e.error !== 'interrupted' && e.error !== 'canceled') this.pause(); };
-    speechSynthesis.speak(u);
+    for (const x of us) speechSynthesis.speak(x);
     this.emit();
+  }
+
+  /**
+   * What the iPhone voice says for a sentence: [{text, voice?, pitch?, lang?, translation?}]. With
+   * character voices, each quote in its character's voice; when learning a language, the translation too.
+   */
+  async systemParts(c, page, i) {
+    const b = this.book;
+    let parts = [{ text: speakable(sentenceText(c, i)) }];
+    if (b?.cast?.on && b.names?.length && !b.bilingual?.on) {
+      const who = await this.speakersOnly(page).catch(() => null);
+      const name = who?.get(i);
+      if (who && who.has(i)) {
+        parts = dialogueParts(c, i).map((p) => {
+          if (!p.quote) return { text: speakable(p.text) };
+          const { voice, pitch } = this.castSystemVoice(name);
+          return { text: speakable(p.text), voice, pitch };
+        }).filter((p) => /[\p{L}\p{N}]/u.test(p.text));
+        if (!parts.length) parts = [{ text: speakable(sentenceText(c, i)) }];
+      }
+    }
+    if (this.bilingualSpeaks()) {
+      const trs = await this.translationsFor(page).catch(() => null);
+      const tr = trs?.[i];
+      if (tr) {
+        const to = b.bilingual.to;
+        const all = window.speechSynthesis?.getVoices() || [];
+        const mine = all.filter((x) => x.lang.toLowerCase().startsWith(to));
+        const voice = mine.find((x) => /premium|enhanced/i.test(x.name)) || mine[0] || null;
+        const part = { text: tr, voice, lang: to, translation: true };
+        if (b.bilingual.order === 'before') parts.unshift(part); else parts.push(part);
+      }
+    }
+    return parts;
+  }
+
+  /** Who speaks on a page, even with the iPhone voice (where castOn's natural-voice check doesn't apply). */
+  async speakersOnly(page) {
+    const b = this.book;
+    if (!b?.cast?.on || !b.names?.length) return null;
+    if (this.castMaps.has(page)) return this.castMaps.get(page).who;
+    const prev = this.castMaps.get(page - 1);
+    const carry = { last: [...(prev?.carry.last || [])] };
+    const c = await this.content(page);
+    const who = attributeSpeakers(c, b.names.map((x) => x.name), carry, b.cast.gender || {});
+    this.castMaps.set(page, { who, carry });
+    return who;
   }
 
   // ---------- Lock screen ----------
@@ -1698,6 +1942,23 @@ export class Reader extends EventTarget {
     return this.timeFor(this.charsLeft());
   }
 
+  /** Seconds of listening to the end of this chapter, or null when the book has no chapters. */
+  chapterSecondsLeft() {
+    const chs = this.book?.chapters;
+    if (!chs?.length) return null;
+    const next = chs.map((c) => c.page).filter((p) => p > this.page).sort((a, b) => a - b)[0];
+    return this.timeFor(this.charsLeft(this.page, this.sentence, Math.min(next ?? this.book.pageCount, this.book.pageCount)));
+  }
+
+  /** The sleep timer stops at a time of day ("11 pm"): today, or tomorrow if that's already past. */
+  setSleepAt(hours, minutes) {
+    const at = new Date();
+    at.setHours(hours, minutes, 0, 0);
+    if (at.getTime() <= Date.now() + 30000) at.setDate(at.getDate() + 1);
+    this.setSleep(Math.max(1, (at.getTime() - Date.now()) / 60000));
+    this.sleepAtClock = at.getTime();
+  }
+
   /** Seconds of listening for `chars` characters from here, at the speed it will be (with speed training's speed-up). */
   timeFor(chars) {
     const t = trainSettings();
@@ -1712,13 +1973,13 @@ export class Reader extends EventTarget {
   }
 
   /** Characters left from the current sentence to the end of what's chosen (estimated for unread pages). */
-  charsLeft(fromPage = this.page, fromSentence = this.sentence) {
+  charsLeft(fromPage = this.page, fromSentence = this.sentence, endPage = null) {
     if (!this.book) return 0;
     const c = this.contents.get(fromPage);
     let chars = 0;
     if (c) for (let i = fromSentence; i < c.sentences.length; i++) chars += c.sentences[i].end - c.sentences[i].start;
     const avg = this.avgPageChars();
-    const end = this.stopPage() ?? this.book.pageCount;
+    const end = endPage ?? this.stopPage() ?? this.book.pageCount;
     for (let p = fromPage + 1; p < end; p++) {
       if (!pageAllowed(this.book, p)) continue;
       const k = this.contents.get(p);
@@ -1727,6 +1988,12 @@ export class Reader extends EventTarget {
     return chars;
   }
 }
+
+// Speakers in the character voice to use before the phone has sorted them into higher and lower voices.
+const DEFAULT_CAST = [3, 21, 40, 77, 102, 160, 231, 305, 388, 450, 512, 600, 680, 777, 850];
+// Apple's voices, by name: for giving women and men in a book voices that fit.
+const APPLE_FEMALE = /samantha|karen|moira|tessa|fiona|victoria|allison|ava|susan|zoe|nicky|serena|kate|veena|siri.*(female|voice [24])|joelle|kathy|princess/i;
+const APPLE_MALE = /daniel|alex|fred|rishi|aaron|tom|oliver|arthur|gordon|lee|evan|nathan|ralph|reed|rocko|grandpa|junior|siri.*(male|voice [13])/i;
 
 /** Mono samples at another sample rate (for two voices that differ). */
 function resample(pcm, from, to) {
