@@ -584,6 +584,10 @@ input[type=range] { width: 100%; accent-color: var(--accent); margin: 6px 0 8px;
 .recap blockquote { margin: 8px 0 12px; padding: 10px 14px; border-left: 3px solid var(--accent); background: var(--accent-soft); border-radius: 0 10px 10px 0; font-family: var(--reading-font, Georgia, serif); line-height: 1.5; }
 .recap blockquote .sub { display: block; margin-top: 6px; font-family: system-ui, sans-serif; font-size: 14px; color: var(--muted); }
 .recap .recap-h { font-weight: 600; margin: 14px 0 4px; }
+.claude-summary p { line-height: 1.5; margin: 0 20px 10px; }
+.claude-summary p:not(.muted):not(.recap-h) { font-family: var(--reading-font, Georgia, serif); font-size: 17px; color: var(--text); }
+.claude-summary .recap-h { color: var(--text); margin-top: 14px; }
+.claude-summary .recap-h .sub { margin-left: 8px; font-weight: 400; font-size: 13px; color: var(--muted); }
 .review-card { background: var(--accent-soft); }
 
 /* Learning a language: the translation under each sentence */

@@ -7,7 +7,8 @@ import * as stats from './stats.js';
 import { APP_VERSION } from './version.js';
 
 // Settings that belong to this phone rather than to the reader.
-const LOCAL_ONLY = /^pr-(last-book|seen-version|music-seeds|music-recent|stats)$/;
+// The Claude key never leaves this phone, so it's never in a backup.
+const LOCAL_ONLY = /^pr-(last-book|seen-version|music-seeds|music-recent|stats|claude-key)$/;
 
 /** Makes the backup: {blob, name, books}. onProgress(0..1). */
 export async function makeBackup(onProgress) {
