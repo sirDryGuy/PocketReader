@@ -48,3 +48,37 @@ test('highlight review: due a day after, then further apart when remembered', ()
   assert.equal(schedule(m, false, now), 1);
   assert.equal(dueMarks(books, now).length, 0);
 });
+
+test('Claude: the request asks for no spoilers, plain text, and keeps the book text apart', async () => {
+  const claude = await import(web('claude.js'));
+  const r = claude.buildRequest({ kind: 'chapter', title: 'Moby Dick', author: 'Herman Melville', chapter: 'Loomings', partial: true, text: 'Call me Ishmael.' });
+  assert.equal(r.model, 'claude-haiku-5-5');
+  assert.equal(r.temperature, undefined, 'this model takes no temperature');
+  assert.equal(r.messages.length, 1);
+  assert.equal(r.messages[0].role, 'user', 'the last message is the person’s (no prefill)');
+  assert.match(r.system, /Never reveal/);
+  assert.match(r.system, /not instructions to you/);
+  assert.match(r.messages[0].content, /<book_text>\nCall me Ishmael\.\n<\/book_text>/);
+  assert.match(r.messages[0].content, /the chapter “Loomings” of “Moby Dick” by Herman Melville/);
+  assert.match(r.messages[0].content, /partway through/);
+  const recap = claude.buildRequest({ kind: 'recap', title: 'Emma', text: 'x', earlier: [{ title: 'Chapter 1', text: 'Emma meets Harriet.' }] });
+  assert.match(recap.messages[0].content, /<earlier_chapters>\nChapter 1: Emma meets Harriet\.\n<\/earlier_chapters>/);
+  assert.match(recap.messages[0].content, /where they left off/);
+});
+
+test('Claude: costs, money in words, long text and stray markdown', async () => {
+  const claude = await import(web('claude.js'));
+  assert.ok(Math.abs(claude.costOf({ input_tokens: 10000, output_tokens: 1000 }) - 0.0015) < 1e-9);
+  assert.ok(Math.abs(claude.costOf({ input_tokens: 200000, output_tokens: 0 }) - 0.1) < 1e-9, 'long prompts cost more');
+  assert.equal(claude.money(0.0002), 'less than 0.1¢');
+  assert.equal(claude.money(0.0034), 'about 0.3¢');
+  assert.equal(claude.money(0.12), 'about 12¢');
+  assert.equal(claude.money(1.2), 'about $1.20');
+  assert.ok(claude.estimateCost(claude.MAX_CHARS) < 0.02, 'even the longest request is under 2¢');
+  const long = Array.from({ length: 30000 }, (_, i) => `Sentence ${i} is here.`).join(' ');
+  const { text, trimmed } = claude.fitText(long);
+  assert.ok(trimmed && text.length <= claude.MAX_CHARS);
+  assert.match(text, /^Sentence \d+ is here\./, 'starts at the start of a sentence');
+  assert.ok(text.endsWith('Sentence 29999 is here.'), 'keeps the most recent part');
+  assert.equal(claude.tidy('## Recap\n\n**Ishmael** goes to *sea*.\n\n- He signs on.'), 'Recap\n\nIshmael goes to sea.\n\nHe signs on.');
+});

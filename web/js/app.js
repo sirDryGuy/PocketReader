@@ -28,6 +28,7 @@ import { dueMarks, schedule as scheduleReview, PER_DAY } from './review.js';
 import { fetchFeed, newItems } from './feeds.js';
 import { handoffData, handoffURL, readHandoff, findSameBook, applyHandoff, qrSVG, scanFrame } from './handoff.js';
 import { LANGS, langName, translateText, translatePage, usage as translateUsage, isOnDevice, DAILY_FREE, DAILY_WITH_EMAIL } from './translate.js';
+import * as claude from './claude.js';
 
 const $ = (s) => document.querySelector(s);
 const el = (tag, attrs = {}, ...kids) => {
@@ -944,6 +945,7 @@ $('#lib-menu-btn').addEventListener('click', async () => {
       { label: 'Feeds…', sub: 'New posts from blogs and news sites, ready to listen to', value: 'feeds' },
       { label: 'Scan a hand-off code…', sub: 'Carry on a book from another device', value: 'scanqr' },
       { label: 'Listening options…', sub: 'Voice boost, shorter pauses, chapter titles, bedtime', value: 'listen' },
+      { label: 'Claude…', sub: claude.hasKey() ? `Recaps and chapter summaries · spent ${claude.money(claude.spent().dollars)}` : 'Set up written recaps and chapter summaries', value: 'claude' },
       { label: 'Share all highlights and notes…', sub: 'One Markdown file for every book', value: 'marks' },
       { label: 'Back up my library', sub: 'Books, places, notes and settings in one file', value: 'backup' },
       { label: 'Restore from a backup…', value: 'restore', onTap: () => $('#pick-backup').click() },
@@ -961,6 +963,7 @@ $('#lib-menu-btn').addEventListener('click', async () => {
   else if (choice === 'stats') openStats();
   else if (choice === 'words') wordsMenu();
   else if (choice === 'listen') listeningMenu();
+  else if (choice === 'claude') claudeSettings();
   else if (choice === 'backup') backupLibrary();
   else if (choice === 'marks') shareMarks(null);
   else if (choice === 'pron') pronunciationMenu();
@@ -1174,6 +1177,7 @@ async function storySoFar(auto = false) {
     items: [
       last ? { label: 'Hear the last part again', sub: 'Starts a few sentences back', value: 'again' } : null,
       { label: 'Read this recap to me', sub: 'With the iPhone voice', value: 'speak' },
+      { label: 'Ask Claude for a recap', sub: claude.hasKey() ? 'A written recap of the story up to here' : 'Set up Claude to get a written recap of the story', value: 'claude' },
       { label: 'Carry on listening', value: 'play' },
       auto ? { label: 'Don’t show this again', sub: 'You can still find it in the book’s menu', value: 'never' } : null,
     ],
@@ -1183,16 +1187,256 @@ async function storySoFar(auto = false) {
   if (v === 'again') { reader.goTo(last.page, last.sentence); reader.play(); }
   else if (v === 'play') onPlayTap();
   else if (v === 'never') saveSettings({ recap: false });
-  else if (v === 'speak' && window.speechSynthesis) {
-    const say = [ch ? `You're in the chapter: ${ch.text}.` : '', ...marks.map((m) => `You marked: ${m.text.replace(/[.!?…]+$/, '')}.${m.note ? ` Your note: ${m.note.replace(/[.!?…]+$/, '')}.` : ''}`),
-      last ? `You left off at: ${last.text}` : ''].filter(Boolean).join(' ');
-    speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(say);
-    const sv = reader.systemVoice();
-    if (sv) { u.voice = sv; u.lang = sv.lang; }
-    speechSynthesis.speak(u);
-    notice('Reading the recap. Tap play to carry on with the book.', 4000);
+  else if (v === 'claude') claudeSummary('recap');
+  else if (v === 'speak') {
+    speakAloud([ch ? `You're in the chapter: ${ch.text}.` : '', ...marks.map((m) => `You marked: ${m.text.replace(/[.!?…]+$/, '')}.${m.note ? ` Your note: ${m.note.replace(/[.!?…]+$/, '')}.` : ''}`),
+      last ? `You left off at: ${last.text}` : ''].filter(Boolean).join(' '), 'Reading the recap. Tap play to carry on with the book.');
   }
+}
+
+/** Reads `say` with the iPhone voice, over whatever is paused. */
+function speakAloud(say, msg) {
+  if (!window.speechSynthesis) return toast('This phone can’t read it aloud.');
+  if (reader.playing) reader.pause();
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(say);
+  const sv = reader.systemVoice();
+  if (sv) { u.voice = sv; u.lang = sv.lang; }
+  speechSynthesis.speak(u);
+  notice(msg, 4000);
+}
+
+// ---------------- Claude: recaps and chapter summaries ----------------
+
+const CLAUDE_KEYS_URL = 'https://platform.claude.com/keys/api-keys';
+const CLAUDE_CONSOLE_URL = 'https://platform.claude.com/';
+
+/** Asks for a key the first time. Resolves true once Claude is ready to use. */
+async function claudeReady() {
+  if (claude.hasKey()) return true;
+  const v = await sheet({
+    title: 'Recaps and summaries from Claude',
+    text: 'Claude can write a recap of the story so far, or a summary of any chapter, and read it to you. It needs your own Claude API key. '
+      + 'Claude.ai subscriptions (Pro and Max) can’t be used by other apps, so the key comes from the Claude Console and is paid as you go: '
+      + 'a chapter summary usually costs well under 1¢. The key is kept only on this phone and is only ever sent to Claude.',
+    items: [
+      { label: 'Get a key', sub: 'Opens the Claude Console: sign in, add a little credit under Billing, then tap Create key', value: 'get', onTap: () => window.open(CLAUDE_KEYS_URL, '_blank', 'noopener') },
+      { label: 'I have a key', sub: 'Paste it in', value: 'paste' },
+    ],
+    closeLabel: 'Not now',
+  });
+  return v ? claudePasteKey() : false;
+}
+
+async function claudePasteKey() {
+  const k = (await sheet({
+    title: 'Paste your Claude API key',
+    text: 'It starts with sk-ant-. When you create it, choose a workspace (not Organization) as its scope.',
+    input: 'sk-ant-…', inputType: 'password', okLabel: 'Save',
+  }))?.trim();
+  if (!k) return false;
+  busy('Checking the key with Claude…', null, 3);
+  try { await claude.checkKey(k); } catch (e) { busy(null); toast(e.message); return false; }
+  busy(null);
+  claude.setKey(k);
+  notice('Claude is ready. Ask for a recap or a chapter summary from a book’s menu.', 4000);
+  return true;
+}
+
+/** Claude's settings: the key, and what it has cost so far. */
+async function claudeSettings() {
+  if (!claude.hasKey()) return claudeReady();
+  const s = claude.spent();
+  const v = await sheet({
+    title: 'Claude',
+    text: `Recaps and chapter summaries are written by ${claude.MODEL_NAME} with your own key, kept only on this phone. `
+      + (s.count ? `Spent on this phone so far: ${claude.money(s.dollars)} for ${s.count} ${s.count === 1 ? 'summary' : 'summaries'}.` : 'Nothing spent yet.'),
+    items: [
+      { label: 'Change the key', value: 'change' },
+      { label: 'Open the Claude Console', sub: 'Your usage, credit and keys', value: 'console', onTap: () => window.open(CLAUDE_CONSOLE_URL, '_blank', 'noopener') },
+      { label: 'Remove the key', sub: 'Saved summaries stay with their books', value: 'remove', danger: true },
+    ],
+  });
+  if (v === 'change') claudePasteKey();
+  else if (v === 'remove') { claude.clearKey(); toast('Claude key removed from this phone.'); }
+}
+
+/** The book's text from page `from` to `to`: up to and including sentence `upto` on the last page, or all of it. */
+async function bookText(b, from, to, upto, onStep, backward = false) {
+  from = b.matter?.on ? Math.max(from, b.matter.start) : from;
+  const pages = [];
+  let chars = 0;
+  const n = to - from + 1;
+  for (let k = 0; k < n; k++) {
+    const p = backward ? to - k : from + k;
+    onStep?.(k / n);
+    let t;
+    if (p === to && upto != null) {
+      const c = await reader.content(p);
+      const lines = [];
+      for (let i = 0; i <= Math.min(upto, c.sentences.length - 1); i++) lines.push(sentenceText(c, i));
+      t = lines.join(' ');
+    } else t = await books.pageText(b, p);
+    t = (t || '').replace(/[ \t]+/g, ' ').replace(/\s*\n\s*\n\s*/g, '\u2029').replace(/\s*\n\s*/g, ' ').replace(/\u2029/g, '\n\n').trim();
+    if (!t) continue;
+    if (backward) pages.unshift(t); else pages.push(t);
+    chars += t.length + 2;
+    if (backward && chars > claude.MAX_CHARS) break; // the start is cut off anyway
+  }
+  return pages.join('\n\n');
+}
+
+const claudeKey = (kind, r) => (kind === 'recap' ? 'recap' : `ch:${r.page}:${r.title}`);
+
+/**
+ * One summary: a saved one if it still fits where you are, otherwise a new one from Claude.
+ * kind 'recap' (the story so far) or 'chapter' (chapter range `r`; the part heard so far if you're in it).
+ * onStep({phase: 'gather'|'read'|'write', f, chars, expect}). Resolves {text, cost, at, saved, cut, partial}.
+ */
+async function getSummary(kind, r, { fresh = false, onStep } = {}) {
+  const b = reader.book;
+  const partial = kind === 'recap' || chapterAt(b, reader.page) === r.index;
+  const upto = `${reader.page}:${reader.sentence}`;
+  const key = claudeKey(kind, r);
+  const old = b.claude?.[key];
+  if (!fresh && old && (partial ? old.upto === upto : !old.upto)) return { ...old, saved: true, partial };
+  const raw = kind === 'recap'
+    ? await bookText(b, 0, reader.page, reader.sentence, (f) => onStep?.({ phase: 'gather', f }), true)
+    : await bookText(b, r.page, partial ? reader.page : r.end, partial ? reader.sentence : null, (f) => onStep?.({ phase: 'gather', f }));
+  if (!raw.trim()) throw new Error('There’s no text here for Claude to read yet.');
+  const { text, trimmed } = claude.fitText(raw);
+  // A long book's start doesn't fit: summaries already made of its first chapters stand in for it.
+  const earlier = !trimmed ? [] : ranges(b).filter((c) => c.index < chapterAt(b, reader.page))
+    .map((c) => ({ title: c.title, s: b.claude?.[claudeKey('chapter', c)] })).filter((c) => c.s && !c.s.upto).map((c) => ({ title: c.title, text: c.s.text }));
+  const expect = kind === 'recap' ? 1700 : 1100; // characters a summary usually runs to
+  onStep?.({ phase: 'read', expect: claude.expectSeconds(text.length) });
+  const res = await claude.summarize({ kind, title: b.title, author: b.author, chapter: r?.title, partial: kind === 'chapter' && partial, text, earlier },
+    ({ chars }) => onStep?.({ phase: 'write', f: Math.min(0.97, chars / expect), chars }));
+  const out = { text: res.text, cost: res.cost, at: Date.now(), upto: partial ? upto : null };
+  b.claude = { ...(b.claude || {}), [key]: out };
+  if (reader.book === b) reader.savePosition();
+  return { ...out, saved: false, cut: res.cut, partial };
+}
+
+/** A recap (kind 'recap') or one chapter's summary (kind 'chapter', range `r`), shown in a sheet. */
+async function claudeSummary(kind, r = null, fresh = false) {
+  const b = reader.book;
+  if (!b || !(await claudeReady())) return;
+  let res;
+  try {
+    res = await getSummary(kind, r, {
+      fresh,
+      onStep: ({ phase, f, expect }) => {
+        if (phase === 'gather') busy('Gathering the text for Claude…', f, 3);
+        else if (phase === 'read') busy('Claude is reading…', null, expect);
+        else busy('Claude is writing…', f);
+      },
+    });
+  } catch (e) { busy(null); return toast(e.message); }
+  busy(null);
+  if (reader.book !== b) return;
+  const title = kind === 'recap' ? 'The story so far' : r.title;
+  const v = await sheet({
+    title,
+    body: summaryBody([{ text: res.text }], res),
+    items: [
+      { label: 'Read it to me', sub: 'With the iPhone voice', value: 'speak' },
+      { label: 'Share or copy', value: 'share' },
+      res.saved ? { label: 'Write a new one', sub: 'Asks Claude again (costs about the same as the first)', value: 'fresh' } : null,
+      { label: 'Carry on listening', value: 'play' },
+    ],
+    closeLabel: 'Close',
+  });
+  if (v === 'speak') speakAloud(res.text, 'Reading Claude’s summary. Tap play to carry on with the book.');
+  else if (v === 'share') shareText(title, res.text);
+  else if (v === 'fresh') claudeSummary(kind, r, true);
+  else if (v === 'play') onPlayTap();
+}
+
+/** Summaries of every chapter up to here (the one you're in, as far as you've got), one after another. */
+async function claudeAllChapters() {
+  const b = reader.book;
+  if (!b || !(await claudeReady())) return;
+  const ci = chapterAt(b, reader.page);
+  const list = ranges(b).filter((r) => r.index <= ci);
+  const done = [];
+  let error = null;
+  for (let i = 0; i < list.length; i++) {
+    const r = list[i];
+    const at = (f) => busy(`Summarising chapter ${i + 1} of ${list.length}…`, (i + f) / list.length);
+    try {
+      const res = await getSummary('chapter', r, { onStep: ({ phase, f }) => at(phase === 'gather' ? 0.1 * f : phase === 'read' ? 0.15 : 0.15 + 0.85 * f) });
+      done.push({ title: r.title, ...res });
+    } catch (e) { error = e; break; }
+    if (reader.book !== b) { busy(null); return; }
+  }
+  busy(null);
+  if (error && !done.length) return toast(error.message);
+  if (error) toast(`Stopped after ${done.length} ${done.length === 1 ? 'chapter' : 'chapters'}. ${error.message}`);
+  const cost = done.filter((d) => !d.saved).reduce((sum, d) => sum + d.cost, 0);
+  const all = done.map((d) => `${d.title}. ${d.text}`).join('\n\n');
+  const v = await sheet({
+    title: 'Chapter by chapter',
+    body: summaryBody(done, { cost, saved: done.every((d) => d.saved), cut: done.some((d) => d.cut) }),
+    items: [
+      { label: 'Read them to me', sub: 'With the iPhone voice', value: 'speak' },
+      { label: 'Share or copy', value: 'share' },
+      { label: 'Carry on listening', value: 'play' },
+    ],
+    closeLabel: 'Close',
+  });
+  if (v === 'speak') speakAloud(all, 'Reading the summaries. Tap play to carry on with the book.');
+  else if (v === 'share') shareText(`${b.title}: chapter summaries`, all);
+  else if (v === 'play') onPlayTap();
+}
+
+/** Summaries (each {title?, text}) with a line on who wrote them and what they cost. */
+function summaryBody(parts, { cost, saved, at, cut, partial }) {
+  const body = el('div', { class: 'recap claude-summary' });
+  for (const p of parts) {
+    if (p.title) body.append(el('p', { class: 'recap-h' }, p.title, p.upto ? el('span', { class: 'sub' }, 'So far') : null));
+    for (const para of p.text.split(/\n\s*\n/)) body.append(el('p', {}, para.trim()));
+  }
+  const when = at ? new Date(at).toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) : '';
+  body.append(el('p', { class: 'muted small' },
+    saved ? `Written by Claude${when ? ` on ${when}` : ''} and saved, so reading it again is free.`
+      : `Written by ${claude.MODEL_NAME} · cost ${claude.money(cost || 0)}.`,
+    partial && parts.length === 1 ? ' Only what you’ve heard so far.' : '',
+    cut ? ' It ran long and was cut short.' : ''));
+  return body;
+}
+
+async function shareText(title, text) {
+  if (navigator.share) return navigator.share({ title, text }).catch(() => {});
+  try { await navigator.clipboard.writeText(`${title}\n\n${text}`); notice('Copied'); } catch { toast('Couldn’t copy on this phone.'); }
+}
+
+/** The book's Claude menu: a recap, this chapter, the one before, or every chapter so far. */
+async function claudeMenu() {
+  const b = reader.book;
+  if (!(await claudeReady())) return;
+  const rs = ranges(b);
+  const ci = chapterAt(b, reader.page);
+  const cur = rs.find((r) => r.index === ci);
+  const prev = rs.find((r) => r.index === ci - 1);
+  const perPage = Math.max(800, (await reader.content(reader.page)).text.length);
+  const cost = (pages) => claude.money(claude.estimateCost(Math.min(claude.MAX_CHARS, pages * perPage)));
+  const v = await sheet({
+    title: 'Summaries from Claude',
+    text: 'Claude only reads up to where you are, so nothing is given away.',
+    items: [
+      { label: 'Recap: the story so far', sub: `Everything up to here · ${cost(reader.page + 1)}`, value: 'recap' },
+      cur ? { label: 'This chapter so far', sub: `${cur.title} · ${cost(reader.page - cur.page + 1)}`, value: 'cur' } : null,
+      prev ? { label: 'The chapter before', sub: `${prev.title} · ${cost(prev.end - prev.page + 1)}`, value: 'prev' } : null,
+      ci > 0 ? { label: 'Every chapter up to here', sub: `${ci + 1} summaries, one after another · ${claude.money(claude.estimateCost(Math.min(claude.MAX_CHARS, (reader.page + 1) * perPage), 1500 * (ci + 1)))} at most`, value: 'all' } : null,
+      { label: 'Claude settings…', sub: `Spent so far: ${claude.money(claude.spent().dollars)}`, value: 'settings' },
+    ],
+  });
+  if (v === 'recap') claudeSummary('recap');
+  else if (v === 'cur') claudeSummary('chapter', cur);
+  else if (v === 'prev') claudeSummary('chapter', prev);
+  else if (v === 'all') claudeAllChapters();
+  else if (v === 'settings') claudeSettings();
 }
 
 /** The end of a book: on to the next book in Up next, or a moment to mark it. */
@@ -2345,6 +2589,7 @@ $('#reader-menu-btn').addEventListener('click', async () => {
       { label: 'Chapters…', sub: b.selected ? `Reading ${b.selected.length} of ${b.chapters.length} chapters` : 'Pick which chapters to read', value: 'chapters' },
       { label: 'Bookmarks and notes…', sub: b.marks?.length ? `${b.marks.length} saved` : 'Press and hold a sentence to add one', value: 'marks' },
       { label: 'Story so far…', sub: 'Your marks and the last part you heard', value: 'recap' },
+      { label: 'Summaries from Claude…', sub: claude.hasKey() ? 'A recap of the story, or a chapter summary' : 'Set up: written recaps and chapter summaries', value: 'claude' },
       { label: 'Learn a language…', sub: b.bilingual?.on ? `On · ${langName(b.bilingual.to)}` : 'Each sentence, then its translation', value: 'bilingual', check: !!b.bilingual?.on },
       { label: 'Read-along for kids', sub: b.kids ? 'On · big words, tap a word to hear it' : 'Big words light up as they’re read', value: 'kids', check: !!b.kids },
       { label: 'Car mode', sub: 'Big buttons, easy to tap', value: 'car' },
@@ -2374,6 +2619,7 @@ $('#reader-menu-btn').addEventListener('click', async () => {
   if (v === 'download') openDownload();
   else if (v === 'marks') marksMenu();
   else if (v === 'recap') storySoFar(false);
+  else if (v === 'claude') claudeMenu();
   else if (v === 'bilingual') bilingualMenu();
   else if (v === 'kids') kidsMenu();
   else if (v === 'handoff') handoffMenu();
@@ -3649,11 +3895,13 @@ async function chapterMenu(i) {
     title: c.title,
     items: [
       { label: 'Read only this chapter', value: 'only' },
+      { label: 'Summary from Claude', sub: c.page > reader.page ? 'You haven’t got here yet, so it gives away what happens' : chapterAt(b, reader.page) === i ? 'What you’ve heard of it so far' : 'The whole chapter', value: 'claude' },
       { label: 'Rename', value: 'rename' },
       { label: 'Remove this chapter mark', sub: 'Its pages join the chapter before', value: 'delete', danger: true },
     ],
   });
   if (v === 'only') { setSelection([i]); $('#ch-play').click(); }
+  else if (v === 'claude') claudeSummary('chapter', ranges(b)[i]);
   else if (v === 'rename') {
     const name = await sheet({ title: 'Rename chapter', input: 'Name', inputValue: c.title, okLabel: 'Save' });
     if (name && name.trim()) { c.title = name.trim(); reader.savePosition(); reader.metaLabel = null; reader.updateMetadata(); renderChapters(); }

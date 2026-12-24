@@ -113,6 +113,9 @@ A new version reaches the app once it's merged into `main` and the publish run h
 - **Finish times:** tap the time left above the timeline to switch between the time left, the clock time the book ends ("Ends 10:42 pm"), when the chapter ends, and the day you'll finish at your usual pace. The sleep timer can also stop **at a time** (say 11 pm).
 - **Textbook mode:** equations, symbols, tables and code are read as words, the way a person would say them: x² as "x squared", ≤ as "is less than or equal to", ½ as "one half", and table rows with their column names. **Auto** (the default) only reads clear maths symbols like ², √ and ≤; **On** also reads powers written with ^, letter fractions, tables and code. Set it in **⋯ › Listening options…**.
 - **Hand off to another device:** **⋯ › Hand off to another device…** shows a QR code (or a link to share) with the book, your place, speed, bookmarks, highlights and notes. Scan it with the other phone's camera, or with **⋯ › Scan a hand-off code…** in the library, and it carries on from the same sentence. Free books and articles download themselves on the other phone; for your own files, add the same book there and the hand-off is applied when you do.
+- **Recaps and chapter summaries from Claude:** **⋯ › Summaries from Claude…** in a book asks Claude (Claude Haiku 5.5) for a written recap of the story so far, a summary of the chapter you're in (as far as you've got), the chapter before, or every chapter up to here. Any chapter's own menu in **Chapters** has **Summary from Claude** too, and so does **Story so far**. Claude is only sent the text up to the sentence you're on, and is told never to guess ahead, so nothing is given away (a chapter you haven't reached says so before you ask). Summaries can be read aloud with the iPhone voice or shared, and they're saved with the book, so reading one again is free.
+  - **Your own key:** Anthropic doesn't let other apps sign in with a Claude.ai subscription (Pro or Max), so it uses a Claude API key from the [Claude Console](https://platform.claude.com/keys/api-keys), paid as you go: add a little credit under Billing, create a key (with a workspace as its scope, not Organization) and paste it in when Pocket Reader asks. A chapter summary costs well under 1¢ and even a long recap about 1¢; the app shows each one's cost, and the total so far in **⋯ › Claude…** in the library.
+  - **Privacy:** the key is kept only on this phone. It isn't in backups or hand-off links, and the app only sends it to Anthropic, along with the book text being summarised.
 
 ### Good to know
 
@@ -134,8 +137,9 @@ They open the app in a real browser sized like an iPhone, with no internet beyon
 - Learn a language shows each translation and reads each sentence, then its translation;
 - a followed blog's newest posts arrive in Up next;
 - a hand-off link carries the place, speed and notes to another phone;
+- Claude setup catches a wrong key, a recap and a chapter summary send only what you've heard (against a stand-in for Claude's servers), saved summaries aren't paid for twice, and the key stays out of backups;
 - the time left switches to the clock time the book ends and the day it'll be finished;
-- lines of dialogue go to the character who says them, high and low voices are told apart, textbook mode reads equations and tables as words, and highlight reviews are spaced further apart each time;
+- lines of dialogue go to the character who says them, high and low voices are told apart, textbook mode reads equations and tables as words, highlight reviews are spaced further apart each time, and Claude requests ask for no spoilers and work out their cost;
 - every app file is in the offline list, every module it imports exists, and the version has its notes.
 
 To run them on a computer: `cd tests && npm ci && npx playwright install chromium && npm test`.
@@ -164,6 +168,7 @@ To run them on a computer: `cd tests && npm ci && npx playwright install chromiu
 | `web/js/review.js` | Daily highlight review: which highlights are due and when each comes back |
 | `web/js/feeds.js` | Feeds: reading RSS, Atom and JSON feeds, finding a site's feed, and which posts are new |
 | `web/js/handoff.js` | Hand-off: the place, speed and notes packed into a short link and QR code, and applied on the other device |
+| `web/js/claude.js` | Claude: the key (kept on the phone), the summary request, costs, and readable errors |
 | `web/js/icons.js` | The app's line icons |
 | `web/js/version.js` | The version number shown in the library's corner and a line on what's new; the app reads it from the website to offer updates (bump it with each release) |
 | `web/js/update.js` | Updating from inside the app: checks the website's version, downloads every app file fresh, then restarts |
@@ -179,7 +184,7 @@ To run them on a computer: `cd tests && npm ci && npx playwright install chromiu
 | `web/js/books.js`, `web/js/db.js` | Library and on-phone storage (IndexedDB) |
 | `web/js/app.js`, `web/index.html`, `web/css/app.css` | Screens |
 | `web/sw.js` | Offline support (app files are checked with the website each time, so updates aren't hidden by old cached copies) |
-| `web/vendor/` | Copies of pdf.js, Tesseract, ONNX Runtime Web, the Piper phonemizer, an MP3 encoder (lamejs), an MP4 muxer, a zip library (fflate), QR code making and reading (qrcode-generator, MIT, and jsQR, Apache 2.0, in `vendor/qr/`) and the OpenDyslexic font (SIL Open Font License, in `vendor/fonts/`), so the app doesn't depend on other websites (voices still download from Hugging Face) |
+| `web/vendor/` | Copies of pdf.js, Tesseract, ONNX Runtime Web, the Piper phonemizer, an MP3 encoder (lamejs), an MP4 muxer, a zip library (fflate), QR code making and reading (qrcode-generator, MIT, and jsQR, Apache 2.0, in `vendor/qr/`), Anthropic's TypeScript library for Claude (Apache 2.0, bundled into one file in `vendor/anthropic/`, loaded only when Claude is first used) and the OpenDyslexic font (SIL Open Font License, in `vendor/fonts/`), so the app doesn't depend on other websites (voices still download from Hugging Face) |
 
 ---
 

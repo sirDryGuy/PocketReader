@@ -246,3 +246,119 @@ test('the time left can show when the book ends on the clock', async () => {
   assert.deepEqual(errors, []);
   await context.close();
 });
+
+/** A stand-in for Claude's servers: checks keys, and streams back a summary. Returns the requests it got. */
+async function fakeClaude(context, summary) {
+  const got = [];
+  await context.route('https://api.anthropic.com/**', async (r) => {
+    const req = r.request();
+    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST, OPTIONS', 'access-control-allow-headers': req.headers()['access-control-request-headers'] || '*' };
+    if (req.method() === 'OPTIONS') return r.fulfill({ status: 204, headers: cors });
+    const headers = await req.allHeaders();
+    const key = (headers.authorization || '').replace(/^Bearer /, '') || headers['x-api-key'];
+    if (key !== 'sk-ant-good') {
+      return r.fulfill({ status: 401, headers: { ...cors, 'content-type': 'application/json' }, body: JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } }) });
+    }
+    if (req.method() === 'GET') return r.fulfill({ status: 200, headers: { ...cors, 'content-type': 'application/json' }, body: JSON.stringify({ id: 'claude-haiku-5-5', type: 'model', display_name: 'Claude Haiku 5.5', created_at: '2026-01-01T00:00:00Z' }) });
+    got.push({ body: req.postDataJSON(), headers });
+    const ev = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`;
+    const text = summary(got.length);
+    r.fulfill({
+      status: 200, headers: { ...cors, 'content-type': 'text/event-stream' },
+      body: ev('message_start', { message: { id: `msg_${got.length}`, type: 'message', role: 'assistant', model: 'claude-haiku-5-5', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 3000, output_tokens: 1 } } })
+        + ev('content_block_start', { index: 0, content_block: { type: 'text', text: '' } })
+        + text.match(/.{1,12}/gs).map((t) => ev('content_block_delta', { index: 0, delta: { type: 'text_delta', text: t } })).join('')
+        + ev('content_block_stop', { index: 0 })
+        + ev('message_delta', { delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 400 } })
+        + ev('message_stop', {}),
+    });
+  });
+  return got;
+}
+
+test('Claude: a recap and a chapter summary of only what you’ve heard, with your own key', async () => {
+  const { context, page, errors } = await phone();
+  const got = await fakeClaude(context, (n) => (n === 1 ? 'Mara reached the **harbour** at dusk.\n\nShe waited for the ferry.' : 'In this chapter the ferry finally comes.'));
+  await openLibrary(page);
+  const para = (w) => Array.from({ length: 40 }, (_, i) => `${w} sentence number ${i} goes on about the grey sea and the gulls.`).join(' ');
+  await openFile(page, 'Harbour.txt', 'text/plain', Buffer.from(`The Harbour\n\n${para('First')}\n\n${para('Second')}\n\n${para('Third')}\n\n${para('Fourth')}\n`));
+  const pages = await page.evaluate(() => window.pocketReader.book.pageCount);
+  assert.ok(pages >= 3, 'the test book has a few pages');
+  await page.evaluate(async () => {
+    const r = window.pocketReader;
+    r.book.chapters = [{ title: 'Arrival', page: 0 }, { title: 'The Ferry', page: 2 }];
+    await r.goTo(2, 1);
+  });
+  const heard = await page.evaluate(async () => { const c = await window.pocketReader.content(2); return c.sentences.map((s) => c.text.slice(s.start, s.end)); });
+
+  // Setting up: a wrong key is caught straight away, a right one is kept on the phone.
+  await page.locator('#reader-menu-btn').click();
+  await page.locator('#sheet .item', { hasText: 'Summaries from Claude' }).click();
+  await page.locator('#sheet .item', { hasText: 'I have a key' }).click();
+  await page.locator('#sheet input').fill('sk-ant-bad');
+  await page.locator('#sheet .item', { hasText: 'Save' }).click();
+  await page.locator('#sheet h3', { hasText: 'didn’t accept the key' }).waitFor({ timeout: 15000 });
+  assert.equal(await page.evaluate(() => localStorage.getItem('pr-claude-key')), null);
+  await page.locator('#sheet .item.cancel').click();
+  await page.locator('#reader-menu-btn').click();
+  await page.locator('#sheet .item', { hasText: 'Summaries from Claude' }).click();
+  await page.locator('#sheet .item', { hasText: 'I have a key' }).click();
+  await page.locator('#sheet input').fill('sk-ant-good');
+  await page.locator('#sheet .item', { hasText: 'Save' }).click();
+
+  // The recap: everything up to the sentence you're on, and nothing after it.
+  await page.locator('#sheet .item', { hasText: 'Recap: the story so far' }).click();
+  await page.locator('#sheet h3', { hasText: 'The story so far' }).waitFor({ timeout: 15000 });
+  const shown = await page.locator('#sheet .claude-summary').textContent();
+  assert.match(shown, /Mara reached the harbour at dusk\./, 'markdown is taken out');
+  assert.match(shown, /Written by Claude Haiku 5\.5 · cost/);
+  const req = got[0];
+  assert.equal(req.body.model, 'claude-haiku-5-5');
+  assert.equal(req.headers['anthropic-dangerous-direct-browser-access'], 'true');
+  assert.match(req.body.system, /Never reveal/);
+  const sent = req.body.messages[0].content;
+  assert.match(sent, /First sentence number 0 goes on/);
+  assert.ok(sent.includes(heard[1].trim()), 'the sentence you are on is included');
+  assert.ok(!sent.includes(heard[2].trim()), 'nothing after where you are is sent');
+  await page.locator('#sheet .item.cancel').click();
+
+  // This chapter so far: from the chapter's start.
+  await page.locator('#reader-menu-btn').click();
+  await page.locator('#sheet .item', { hasText: 'Summaries from Claude' }).click();
+  await page.locator('#sheet .item', { hasText: 'This chapter so far' }).click();
+  await page.locator('#sheet h3', { hasText: 'The Ferry' }).waitFor({ timeout: 15000 });
+  assert.match(await page.locator('#sheet .claude-summary').textContent(), /the ferry finally comes/);
+  assert.match(got[1].body.messages[0].content, /the chapter “The Ferry”/);
+  assert.ok(!got[1].body.messages[0].content.includes('First sentence number 0 '), 'only this chapter is sent');
+  await page.locator('#sheet .item.cancel').click();
+
+  // Asking again from the same place reads the saved one, without paying again.
+  await page.locator('#reader-menu-btn').click();
+  await page.locator('#sheet .item', { hasText: 'Summaries from Claude' }).click();
+  await page.locator('#sheet .item', { hasText: 'Recap: the story so far' }).click();
+  await page.locator('#sheet .claude-summary', { hasText: 'reading it again is free' }).waitFor();
+  assert.equal(got.length, 2);
+  await page.locator('#sheet .item.cancel').click();
+
+  // Every chapter up to here: the ones already summarised aren't asked for again.
+  await page.locator('#reader-menu-btn').click();
+  await page.locator('#sheet .item', { hasText: 'Summaries from Claude' }).click();
+  await page.locator('#sheet .item', { hasText: 'Every chapter up to here' }).click();
+  await page.locator('#sheet h3', { hasText: 'Chapter by chapter' }).waitFor({ timeout: 15000 });
+  const both = await page.locator('#sheet .claude-summary .recap-h').allTextContents();
+  assert.deepEqual(both.map((t) => t.replace('So far', '').trim()), ['Arrival', 'The Ferry']);
+  assert.equal(got.length, 3, 'only the chapter not done yet is asked for');
+  assert.match(got[2].body.messages[0].content, /the chapter “Arrival”/);
+  assert.doesNotMatch(got[2].body.messages[0].content, /partway through/, 'a chapter already heard is summarised whole');
+
+  // The key stays on this phone: it isn't in a backup.
+  const inBackup = await page.evaluate(async () => {
+    const { makeBackup, readBackup } = await import('./js/backup.js');
+    const { info } = await readBackup((await makeBackup()).blob);
+    return JSON.stringify(info);
+  });
+  assert.match(inBackup, /pr-claude-spent/, 'the backup has the other Claude settings');
+  assert.ok(!inBackup.includes('sk-ant-good'), 'but not the key');
+  assert.deepEqual(errors, []);
+  await context.close();
+});

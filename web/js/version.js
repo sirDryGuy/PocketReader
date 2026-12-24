@@ -1,4 +1,4 @@
 // The app's version, shown in the corner of the library. Bump it with every release, and say in a
 // line what's new: the app checks this file on the website to offer updates.
-export const APP_VERSION = '2.0.0';
-export const APP_NOTES = 'Loading bars everywhere, with how long is left. Snap a page and hear it at once. Learn a language: each sentence, then its translation. A voice for each character. A daily review of your highlights. The story so far when you come back to a book. Follow blogs and news sites into Up next. Read-along for kids. See when a book ends on the clock, or stop at 11 pm. Textbook mode reads equations and tables. Hand a book off to another device with a QR code.';
+export const APP_VERSION = '2.1.0';
+export const APP_NOTES = 'Claude can now write a recap of the story so far and a summary of any chapter, and read it to you. It only reads up to where you are, so nothing is given away. It uses your own Claude API key (paid as you go, usually well under 1¢ a chapter), kept only on this phone. Find it in a book’s menu under Summaries from Claude.';

@@ -142,7 +142,10 @@ loading-bars release.
 
 Vanilla JavaScript ES modules, no build step, no framework. `web/index.html` loads
 `js/app.js` as a module. All third-party code is vendored in `web/vendor/` (the app never depends on
-a CDN; voices are the only big download, from Hugging Face).
+a CDN; voices are the only big download, from Hugging Face). `vendor/anthropic/sdk.mjs` is
+`@anthropic-ai/sdk` 1.25.0 bundled into one ES module with esbuild
+(`export { default } from '@anthropic-ai/sdk'` → `esbuild --bundle --format=esm --platform=browser --minify`, ~425 KB);
+rebuild the same way to update it.
 
 | File | Role |
 | --- | --- |
@@ -167,6 +170,7 @@ a CDN; voices are the only big download, from Hugging Face).
 | `js/review.js` | Spaced repetition for highlights. |
 | `js/feeds.js` | RSS/Atom/JSON Feed parsing, feed discovery, rss2json relay fallback. |
 | `js/handoff.js` | Hand-off payload → deflate → base64url link → QR (vendor `qr/qrcode.mjs`), scanning (vendor `qr/jsqr.mjs`). |
+| `js/claude.js` | Claude recaps/summaries (2.1.0): key in `pr-claude-key`, `buildRequest`, `summarize` (streaming), `costOf`/`money`, `explain` (readable errors), `fitText`, `tidy`. Lazy-loads `vendor/anthropic/sdk.mjs`. |
 | `js/lookup.js`, `js/stats.js`, `js/backup.js`, `js/quote.js`, `js/language.js`, `js/audio-tweaks.js`, `js/icons.js`, `js/update.js`, `js/version.js` | Word lookup, listening stats, zip backup, quote cards, language detection, voice boost/silence trim/chime, icons, in-app update, version. |
 | `sw.js` | Service worker. App files: network first with `cache: 'no-cache'` (so updates are never hidden), cache fallback offline. `vendor/`: cache first. `no-store` requests (update checks) bypass it. |
 
@@ -198,6 +202,9 @@ Reading: `rate, voiceId, dialogueVoice, stopAfterPage, selected (chapter indexes
 ('reading'|'want'|'finished'), collection, seriesNo`.
 Marks: `marks [{id, page, sentence, text, highlight, bookmark, note, created, review {step, due, seen}}]`.
 People: `names [{name, count, first…}], namesPages`.
+Claude (2.1.0): `claude {[key]: {text, cost, at, upto}}`, key `recap` or `ch:${page}:${title}`;
+`upto` = `"page:sentence"` for a recap or a chapter heard partway (reused only from that exact place),
+null for a whole chapter.
 2.0 features: `snap` (Snap and listen book), `kids, kidsSize, kidsSleep`, `bilingual {on, to, order
 'after'|'before', speak}`, `cast {on, v, gender {name: 'f'|'m'}, people {name: sid}, other, sys
 {name: voiceURI}}`, `langAsked`, `quizzed`.
@@ -215,8 +222,9 @@ feeds [{url, title, seen[], last, error}], pendingHandoffs [], epoch, repeat`.
 ### Other localStorage keys
 `pr-look` (theme/font/size/spacing), `pr-lib` (shelf/sort), `pr-queue` (Up next), `pr-last-book`
 (reopen on launch), `pr-words` (word list), `pr-stats`, `pr-welcomed`, `pr-seen-version`,
-`pr-music-seeds`, `pr-music-recent`, `pr-translate-use`, `pr-dl-split`, `pr-font`.
-Backups (`backup.js`) include all `pr-*` keys except `pr-(last-book|seen-version|music-seeds|music-recent|stats)` (stats are merged).
+`pr-music-seeds`, `pr-music-recent`, `pr-translate-use`, `pr-dl-split`, `pr-font`,
+`pr-claude-key` (the person's Claude API key; never in backups or hand-off), `pr-claude-spent` ({dollars, count}).
+Backups (`backup.js`) include all `pr-*` keys except `pr-(last-book|seen-version|music-seeds|music-recent|stats|claude-key)` (stats are merged).
 
 ## 8. The reading engine (`player.js`, class `Reader`)
 
@@ -344,6 +352,7 @@ repeats; `cast.sys` overrides.
 | Finish times | `timeLeftLabel`, `TIME_MODES`, `setSleepAt` | Tap time left to cycle; sleep "At a time…". |
 | Textbook mode | `textbook.js`, `text.js speakable` | Auto (maths symbols only) / On (also ^ powers, fractions, tables, code) / Off. |
 | Hand off | `handoff.js`, `handoffMenu`, `scanHandoff`, `receiveHandoff`, `placeHandoff` | Payload `{v:1,t,a,n,p,s,r,src{k:'se'|'ia'|'url',id},m:[[page,sentence,flags,note]]}`; unknown own files wait in `pendingHandoffs`. |
+| Claude recaps and chapter summaries (2.1.0) | `claude.js`; app.js `claudeReady`, `claudePasteKey`, `claudeSettings`, `claudeMenu`, `getSummary`, `claudeSummary`, `claudeAllChapters`, `bookText`, `speakAloud` | Reader menu "Summaries from Claude…", chapter menu "Summary from Claude", Story so far "Ask Claude for a recap", library "Claude…". Model `claude-haiku-5-5` (owner's choice), effort low, streaming. Only text up to the current sentence is sent; text over `MAX_CHARS` (360k chars, ~90k tokens, keeps the cheaper under-100k-token price) keeps the most recent part plus saved earlier chapter summaries. |
 
 ## 11. iPhone and browser gotchas (lessons learned)
 
@@ -387,6 +396,10 @@ repeats; `cast.sys` overrides.
   keeps place (fake `speechSynthesis` that cancels on each speak); offline after one visit;
   2.0.0 adds: busy bar + time left, Learn a language (routed MyMemory), feeds (routed RSS → Up next),
   hand-off link round trip between two contexts, finish-time labels.
+  2.1.0 adds: Claude (a stand-in `api.anthropic.com` via `context.route`: answers the CORS preflight
+  by echoing `access-control-request-headers`, checks the key from `Authorization: Bearer`, streams
+  SSE events) — wrong key caught, recap/chapter send only what's heard, saved ones reused, key not
+  in backups. `logic.test.mjs` checks `buildRequest`, costs, `fitText`, `tidy`.
 - Run locally: `cd tests && npm ci && npm test` (in this container Playwright is preinstalled).
 - Tip: set settings only after the library has loaded (`openLibrary` first), then reload; and match
   sheet items exactly (e.g. `/^\s*Start\s*$/`) because the previous menu may still be on screen.
@@ -410,7 +423,8 @@ need to recreate one:
 ### Never verified on a real device (ask the owner)
 Locked-screen playback quality, AirPods behaviour, iPhone camera (scan, snap, QR), share sheet
 saving, real LibriTTS-R character voice download and the f/m pool sorting, live MyMemory, rss2json,
-on-device translation.
+on-device translation, a real Claude API key end to end (CORS from github.io, real costs, real
+error texts for no credit / organization-scoped keys).
 
 ## 13. Version history
 
@@ -433,12 +447,15 @@ on-device translation.
 | 1.8.0 | #14 | 12-07 | Speed training + 9 features |
 | 1.9.0 | #15 | 12-07 | iPhone voice bridge, background get-ready |
 | — | #16 | 12-13 | CI tests gate publishing (merged by someone else) |
-| 2.0.0 | #17 | 12-19 | Loading bars + 10 features. **Opened, not merged at time of writing; the owner was asked whether to merge.** |
+| 2.0.0 | #17 | 12-19 | Loading bars + 10 features |
+| 2.1.0 | (not merged yet) | 12-24 | Claude recaps and chapter summaries (own API key) |
 
 ## 14. Known limits, unverified parts, open threads
 
-- **PR #17 (2.0.0)** awaited the owner's go-ahead to merge when this bible was written. Check its
-  state first (`gh api repos/sirDryGuy/PocketReader/pulls/17 --jq '.state,.merged_at'`).
+- **Claude sign-in:** the owner asked for "log in with your Claude subscription". Anthropic's terms
+  don't allow third-party apps to offer Claude.ai login or use Free/Pro/Max credentials
+  (code.claude.com/docs/en/legal-and-compliance, "Authentication and credential use"), so 2.1.0 uses
+  the person's own API key instead. Don't build a subscription login.
 - Character voices with natural voices were only tested with a single-speaker stand-in; the real
   904-speaker model and pitch sorting are unverified. Character voices with natural voices are
   English-only (any language with the iPhone voice).
