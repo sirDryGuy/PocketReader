@@ -448,7 +448,7 @@ error texts for no credit / organization-scoped keys).
 | 1.9.0 | #15 | 12-07 | iPhone voice bridge, background get-ready |
 | — | #16 | 12-13 | CI tests gate publishing (merged by someone else) |
 | 2.0.0 | #17 | 12-19 | Loading bars + 10 features |
-| 2.1.0 | (not merged yet) | 12-24 | Claude recaps and chapter summaries (own API key) |
+| 2.1.0 | #18 | 12-24 | Claude recaps and chapter summaries (own API key) |
 
 ## 14. Known limits, unverified parts, open threads
 
